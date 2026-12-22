@@ -57,6 +57,7 @@ interface RequestsTableProps {
   modelIDFilter: string;
   dateRange?: DateTimeRangeValue;
   queryWhere?: Record<string, any>;
+  queryHasRetries?: boolean;
   onNextPage: () => void;
   onPreviousPage: () => void;
   onPageSizeChange: (pageSize: number) => void;
@@ -102,6 +103,7 @@ export function RequestsTable({
   modelIDFilter,
   dateRange,
   queryWhere,
+  queryHasRetries,
   onNextPage,
   onPreviousPage,
   onPageSizeChange,
@@ -243,8 +245,8 @@ export function RequestsTable({
   }, []);
 
   const animationResetKey = useMemo(
-    () => JSON.stringify({ queryWhere: queryWhere ?? null, autoRefreshResumeKey }),
-    [queryWhere, autoRefreshResumeKey]
+    () => JSON.stringify({ queryWhere: queryWhere ?? null, queryHasRetries: queryHasRetries ?? null, autoRefreshResumeKey }),
+    [queryWhere, queryHasRetries, autoRefreshResumeKey]
   );
   const displayedData = useAnimatedList(data, showRefresh && autoRefreshInterval !== null, pageSize, animationResetKey);
 
@@ -334,6 +336,7 @@ export function RequestsTable({
         autoRefreshInterval={autoRefreshInterval}
         onAutoRefreshIntervalChange={onAutoRefreshIntervalChange}
         enableColumnOrdering
+        enableMetricColors
         getColumnLabel={(id) => t(`requests.columns.${id}`, { defaultValue: id })}
       />
       <div className='shadow-soft relative mt-2 flex-1 overflow-auto rounded-2xl border border-[var(--table-border)] sm:mt-4'>
@@ -421,6 +424,7 @@ export function RequestsTable({
         initialRequests={data}
         pageInfo={pageInfo}
         queryWhere={queryWhere}
+        queryHasRetries={queryHasRetries}
         onViewDetail={onViewDetail}
       />
     </div>

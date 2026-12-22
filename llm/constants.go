@@ -3,6 +3,7 @@ package llm
 type RequestType string
 
 const (
+	RequestTypeRealtime   RequestType = "realtime"
 	RequestTypeChat       RequestType = "chat"
 	RequestTypeEmbedding  RequestType = "embedding"
 	RequestTypeRerank     RequestType = "rerank"
@@ -21,7 +22,33 @@ const (
 	RequestTypeModeration RequestType = "moderation"
 	// RequestTypeAlphaSearch is the Codex/CPA alpha search request type, maps to /v1/alpha/search.
 	RequestTypeAlphaSearch RequestType = "alpha_search"
+
+	// RequestTypeSystemOne represents a System One decision inference request.
+	RequestTypeSystemOne RequestType = "systemone"
+	// RequestTypeDecisions represents an OpenAI Decisions request.
+	RequestTypeDecisions RequestType = "decisions"
 )
+
+// AllRequestTypes returns all declared RequestType values. The caller owns the returned slice.
+func AllRequestTypes() []RequestType {
+	return []RequestType{
+		RequestTypeChat,
+		RequestTypeEmbedding,
+		RequestTypeRerank,
+		RequestTypeImage,
+		RequestTypeVideo,
+		RequestTypeCompact,
+		RequestTypeCompletion,
+		RequestTypeSpeech,
+		RequestTypeTranscription,
+		RequestTypeTranslation,
+		RequestTypeModeration,
+		RequestTypeAlphaSearch,
+		RequestTypeSystemOne,
+		RequestTypeDecisions,
+		RequestTypeRealtime,
+	}
+}
 
 func (r RequestType) String() string {
 	return string(r)
@@ -30,12 +57,14 @@ func (r RequestType) String() string {
 type APIFormat string
 
 const (
-	APIFormatOpenAIChatCompletion APIFormat = "openai/chat_completions"
-	APIFormatOpenAICompletion     APIFormat = "openai/completions"
-	APIFormatOpenAIResponse       APIFormat = "openai/responses"
-	// APIFormatOpenAIResponseWebSocket identifies a downstream Responses
-	// WebSocket request in persisted request/trace metadata. Upstream channel
-	// selection continues to use APIFormatOpenAIResponse with websocket transport.
+	APIFormatOpenAIRealtime          APIFormat = "openai/realtime"
+	APIFormatOpenAIRealtimeWebSocket APIFormat = "openai/realtime-ws"
+	APIFormatQwenRealtimeWebSocket   APIFormat = "qwen/realtime-ws"
+	APIFormatOpenAIChatCompletion    APIFormat = "openai/chat_completions"
+	APIFormatOpenAICompletion        APIFormat = "openai/completions"
+	APIFormatOpenAIResponse          APIFormat = "openai/responses"
+	// APIFormatOpenAIResponseWebSocket identifies the Responses WebSocket protocol
+	// for endpoint selection, transformation and persisted request/trace metadata.
 	APIFormatOpenAIResponseWebSocket APIFormat = "openai/responses-ws"
 	APIFormatOpenAIResponseCompact   APIFormat = "openai/responses_compact"
 	APIFormatOpenAIImageGeneration   APIFormat = "openai/image_generation"
@@ -50,6 +79,7 @@ const (
 	APIFormatOpenAIModeration    APIFormat = "openai/moderations"
 	APIFormatOpenAIAlphaSearch   APIFormat = "openai/alpha_search"
 	APIFormatGeminiContents      APIFormat = "gemini/contents"
+	APIFormatGeminiInteractions  APIFormat = "gemini/interactions"
 	APIFormatAnthropicMessage    APIFormat = "anthropic/messages"
 	APIFormatAiSDKText           APIFormat = "aisdk/text"
 	APIFormatAiSDKDataStream     APIFormat = "aisdk/datastream"
@@ -59,10 +89,59 @@ const (
 	APIFormatJinaRerank    APIFormat = "jina/rerank"
 	APIFormatJinaEmbedding APIFormat = "jina/embeddings"
 
+	APIFormatTypeSafeSystemOne APIFormat = "typesafe/systemone"
+	APIFormatOpenAIDecisions   APIFormat = "openai/decisions"
+
 	APIFormatOllamaChat    APIFormat = "ollama/chat"
 	APIFormatSeedanceVideo APIFormat = "seedance/video"
 	APIFormatZenmuxVideo   APIFormat = "zenmux/video"
+
+	// APIFormatModelScopeImage is the ModelScope-native image protocol. ModelScope
+	// serves image generation and image editing on one async endpoint, so a single
+	// provider format covers both directions. It is a provider-only default
+	// endpoint and is intentionally absent from the configurable format list.
+	APIFormatModelScopeImage APIFormat = "modelscope/image_generation"
 )
+
+// AllAPIFormats returns all declared APIFormat values. The caller owns the returned slice.
+// This includes inbound-only and provider-only formats; it is not a list of
+// formats supported by a particular endpoint or request-body encoding.
+func AllAPIFormats() []APIFormat {
+	return []APIFormat{
+		APIFormatOpenAIChatCompletion,
+		APIFormatOpenAICompletion,
+		APIFormatOpenAIResponse,
+		APIFormatOpenAIResponseWebSocket,
+		APIFormatOpenAIResponseCompact,
+		APIFormatOpenAIImageGeneration,
+		APIFormatOpenAIImageEdit,
+		APIFormatOpenAIImageVariation,
+		APIFormatOpenAIEmbedding,
+		APIFormatOpenAIVideo,
+		APIFormatOpenAISpeech,
+		APIFormatOpenAITranscription,
+		APIFormatOpenAITranslation,
+		APIFormatOpenAIModeration,
+		APIFormatOpenAIAlphaSearch,
+		APIFormatGeminiContents,
+		APIFormatGeminiInteractions,
+		APIFormatAnthropicMessage,
+		APIFormatAiSDKText,
+		APIFormatAiSDKDataStream,
+		APIFormatGeminiEmbedding,
+		APIFormatJinaRerank,
+		APIFormatJinaEmbedding,
+		APIFormatTypeSafeSystemOne,
+		APIFormatOpenAIDecisions,
+		APIFormatOllamaChat,
+		APIFormatSeedanceVideo,
+		APIFormatZenmuxVideo,
+		APIFormatModelScopeImage,
+		APIFormatOpenAIRealtimeWebSocket,
+		APIFormatOpenAIRealtime,
+		APIFormatQwenRealtimeWebSocket,
+	}
+}
 
 func (f APIFormat) String() string {
 	return string(f)

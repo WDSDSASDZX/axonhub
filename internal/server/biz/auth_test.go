@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/looplj/axonhub/internal/authz"
+	"github.com/looplj/axonhub/internal/contexts"
 	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/ent/apikey"
 	"github.com/looplj/axonhub/internal/ent/enttest"
@@ -99,7 +100,8 @@ func setupTestAuthService(t *testing.T, cacheConfig xcache.Config) (*AuthService
 	require.NoError(t, err)
 
 	userService := &UserService{
-		UserCache: xcache.NewFromConfig[ent.User](cacheConfig),
+		UserCache:           xcache.NewFromConfig[ent.User](cacheConfig),
+		permissionValidator: NewPermissionValidator(),
 	}
 
 	projectService := &ProjectService{
@@ -159,7 +161,7 @@ func TestAuthService_GenerateJWTToken(t *testing.T) {
 	require.NotEmpty(t, token)
 
 	// Get the actual secret key for validation
-	secretKey, err := authService.SystemService.SecretKey(ctx)
+	secretKey, err := authService.SystemService.SecretKey(authz.NewSystemContext(ctx))
 	require.NoError(t, err)
 
 	// Verify token structure
@@ -178,6 +180,57 @@ func TestAuthService_GenerateJWTToken(t *testing.T) {
 	exp, ok := claims["exp"].(float64)
 	require.True(t, ok)
 	require.True(t, exp > float64(time.Now().Unix()))
+}
+
+func TestAuthService_RefreshJWTToken(t *testing.T) {
+	authService, client, cleanup := setupTestAuthService(t, xcache.Config{Mode: xcache.ModeMemory})
+	defer cleanup()
+	defer client.Close()
+
+	ctx := authz.WithTestBypass(ent.NewContext(context.Background(), client))
+	testUser, err := client.User.Create().
+		SetEmail("refresh@example.com").
+		SetPassword("test-password").
+		SetStatus(user.StatusActivated).
+		Save(ctx)
+	require.NoError(t, err)
+
+	now := time.Now().Truncate(time.Second)
+	authTime := now.Add(-25 * 24 * time.Hour)
+	token, err := authService.GenerateJWTTokenAt(ctx, testUser, authTime, authTime)
+	require.NoError(t, err)
+
+	_, renewed, err := authService.RefreshJWTToken(ctx, token, now.Add(-10*24*time.Hour))
+	require.NoError(t, err)
+	require.False(t, renewed)
+
+	refreshed, renewed, err := authService.RefreshJWTToken(ctx, token, now)
+	require.NoError(t, err)
+	require.True(t, renewed)
+	require.NotEqual(t, token, refreshed)
+
+	parsed, _, err := jwt.NewParser().ParseUnverified(refreshed, jwt.MapClaims{})
+	require.NoError(t, err)
+	claims, ok := parsed.Claims.(jwt.MapClaims)
+	require.True(t, ok)
+	require.Equal(t, float64(testUser.ID), claims["user_id"])
+	require.Equal(t, float64(authTime.Unix()), claims["auth_time"])
+	require.Equal(t, float64(now.Add(AdminSessionIdle).Unix()), claims["exp"])
+
+	legacy, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"user_id": testUser.ID,
+		"exp":     now.Add(24 * time.Hour).Unix(),
+	}).SignedString([]byte(mustTestSecretKey(t, authService, ctx)))
+	require.NoError(t, err)
+	_, renewed, err = authService.RefreshJWTToken(ctx, legacy, now)
+	require.NoError(t, err)
+	require.False(t, renewed)
+}
+
+func mustTestSecretKey(t *testing.T, authService *AuthService, ctx context.Context) string {
+	secretKey, err := authService.SystemService.SecretKey(authz.NewSystemContext(ctx))
+	require.NoError(t, err)
+	return secretKey
 }
 
 func TestAuthService_AuthenticateUser(t *testing.T) {
@@ -231,7 +284,7 @@ func TestAuthService_AuthenticateUser(t *testing.T) {
 	require.Contains(t, err.Error(), "invalid email or password")
 
 	// Test deactivated user
-	_, err = authService.UserService.UpdateUserStatus(ctx, testUser.ID, user.StatusDeactivated)
+	_, err = authService.UserService.UpdateUserStatus(contexts.WithUser(ctx, createOwnerUser(t, ctx, client)), testUser.ID, user.StatusDeactivated)
 	require.NoError(t, err)
 
 	_, err = authService.AuthenticateUser(ctx, "test@example.com", password)
@@ -299,7 +352,7 @@ func TestAuthService_AuthenticateJWTToken(t *testing.T) {
 	}
 
 	// Get secret key for signing
-	secretKey, err := authService.SystemService.SecretKey(ctx)
+	secretKey, err := authService.SystemService.SecretKey(authz.NewSystemContext(ctx))
 	require.NoError(t, err)
 
 	expiredToken := jwt.NewWithClaims(jwt.SigningMethodHS256, expiredClaims)
@@ -310,7 +363,7 @@ func TestAuthService_AuthenticateJWTToken(t *testing.T) {
 	require.Error(t, err)
 
 	// Test deactivated user
-	_, err = authService.UserService.UpdateUserStatus(ctx, testUser.ID, user.StatusDeactivated)
+	_, err = authService.UserService.UpdateUserStatus(contexts.WithUser(ctx, createOwnerUser(t, ctx, client)), testUser.ID, user.StatusDeactivated)
 	require.NoError(t, err)
 
 	// Generate new token for deactivated user

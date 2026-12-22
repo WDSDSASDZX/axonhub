@@ -1,7 +1,6 @@
-import { AuthUser, getTokenFromStorage } from '@/stores/authStore';
-
-// Same domain, no need to add baseURL.
-export const API_BASE_URL = '';
+import { appPath } from '@/lib/app-path';
+import { ensureFreshAccessToken } from '@/lib/auth-session';
+import type { AuthUser } from '@/stores/authStore';
 
 type ErrorResponseBody = {
   message?: string;
@@ -49,7 +48,7 @@ class ApiError extends Error {
 export async function apiRequest<T>(endpoint: string, options: ApiRequestOptions = {}): Promise<T> {
   const { method = 'GET', headers = {}, body, requireAuth = false } = options;
 
-  const url = `${API_BASE_URL}${endpoint}`;
+  const url = appPath(endpoint);
 
   const requestHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -58,7 +57,7 @@ export async function apiRequest<T>(endpoint: string, options: ApiRequestOptions
 
   // Add Authorization header if auth is required
   if (requireAuth) {
-    const token = getTokenFromStorage();
+    const token = await ensureFreshAccessToken();
     if (token) {
       requestHeaders['Authorization'] = `Bearer ${token}`;
     }

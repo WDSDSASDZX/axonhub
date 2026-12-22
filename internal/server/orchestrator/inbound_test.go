@@ -3,21 +3,25 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/looplj/axonhub/internal/authz"
 	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/ent/enttest"
 	"github.com/looplj/axonhub/internal/ent/request"
+	"github.com/looplj/axonhub/internal/ent/requestexecution"
 	"github.com/looplj/axonhub/internal/pkg/xcache"
 	"github.com/looplj/axonhub/internal/server/biz"
 	"github.com/looplj/axonhub/llm"
 	"github.com/looplj/axonhub/llm/httpclient"
 	"github.com/looplj/axonhub/llm/streams"
 	"github.com/looplj/axonhub/llm/transformer"
+	anthropic "github.com/looplj/axonhub/llm/transformer/anthropic"
 )
 
 // mockInboundTransformer is a mock transformer for testing.
@@ -121,7 +125,7 @@ func newInboundPersistentStreamHelper(
 
 	requestService := createTestRequestService(t, client)
 
-	testRequest := &ent.Request{ID: 1}
+	testRequest := &ent.Request{ID: 1, RequestBody: []byte(`{"stream":true}`)}
 	testRequestExec := &ent.RequestExecution{ID: 1}
 
 	state := &PersistenceState{StreamCompleted: false}
@@ -171,8 +175,7 @@ func TestInboundPersistentStream_Close_WithCompleteResponse(t *testing.T) {
 	require.True(t, stream.Next(), "Expected Next() to return true")
 	event := stream.Current()
 	require.NotNil(t, event, "Expected current event to not be nil")
-
-	assert.True(t, state.StreamCompleted, "StreamCompleted should be true after consuming finish_reason")
+	stream.AcknowledgeDelivery()
 
 	err := stream.Close()
 	require.NoError(t, err, "Close() should not return an error")
@@ -219,14 +222,336 @@ func TestInboundPersistentStream_Close_WithTerminalEvent(t *testing.T) {
 	require.True(t, stream.Next(), "Expected Next() to return true for [DONE] event")
 	event := stream.Current()
 	require.NotNil(t, event, "Expected current event to not be nil")
-
-	assert.True(t, state.StreamCompleted, "StreamCompleted should be true after [DONE] event")
+	stream.AcknowledgeDelivery()
 
 	err := stream.Close()
 	require.NoError(t, err, "Close() should not return an error")
 
 	assert.True(t, state.StreamCompleted, "StreamCompleted should remain true after Close()")
 	assert.True(t, mockStream.closed, "Stream should be closed")
+}
+
+func TestInboundPersistentStream_Close_ErrorAfterTerminalKeepsRequestCompleted(t *testing.T) {
+	client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
+	defer client.Close()
+
+	ctx := authz.WithTestBypass(ent.NewContext(context.Background(), client))
+	project := createTestProject(t, ctx, client)
+	ch := createTestChannel(t, ctx, client)
+	_, requestService, _, _ := setupTestServices(t, client)
+	req, err := client.Request.Create().
+		SetProjectID(project.ID).
+		SetChannelID(ch.ID).
+		SetModelID("gpt-5").
+		SetStatus(request.StatusProcessing).
+		SetRequestBody([]byte(`{"stream":true}`)).
+		SetStream(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	completed := &httpclient.StreamEvent{
+		Type: "response.completed",
+		Data: []byte(`{"type":"response.completed","response":{"id":"resp_123","status":"completed","output":[]}}`),
+	}
+	mockStream := &mockStream{
+		events: []*httpclient.StreamEvent{completed},
+		err:    io.ErrUnexpectedEOF,
+	}
+	mockTransformer := &mockInboundTransformer{
+		aggregateResponseBody: []byte(`{"id":"resp_123","status":"completed","output":[]}`),
+		aggregateMeta:         llm.ResponseMeta{ID: "resp_123"},
+	}
+	state := &PersistenceState{}
+	stream := NewInboundPersistentStream(
+		ctx,
+		mockStream,
+		req,
+		&ent.RequestExecution{ID: 1},
+		requestService,
+		mockTransformer,
+		nil,
+		state,
+	)
+
+	require.True(t, stream.Next())
+	_ = stream.Current()
+	require.False(t, stream.Next())
+	require.ErrorIs(t, stream.Err(), io.ErrUnexpectedEOF)
+	stream.AcknowledgeDelivery()
+	require.NoError(t, stream.Close())
+	require.True(t, state.StreamCompleted)
+
+	dbReq, err := client.Request.Get(ctx, req.ID)
+	require.NoError(t, err)
+	require.Equal(t, request.StatusCompleted, dbReq.Status)
+}
+
+func TestInboundPersistentStream_Close_CompleteAggregateAfterStreamErrorCompletesRequest(t *testing.T) {
+	client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
+	defer client.Close()
+
+	ctx := authz.WithTestBypass(ent.NewContext(context.Background(), client))
+	project := createTestProject(t, ctx, client)
+	ch := createTestChannel(t, ctx, client)
+	_, requestService, _, _ := setupTestServices(t, client)
+	req, err := client.Request.Create().
+		SetProjectID(project.ID).
+		SetChannelID(ch.ID).
+		SetModelID("claude-opus-5-5").
+		SetFormat("anthropic/messages").
+		SetStatus(request.StatusProcessing).
+		SetRequestBody([]byte(`{"stream":true}`)).
+		SetStream(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	stream := &mockStream{
+		events: []*httpclient.StreamEvent{{
+			Type: "content_block_delta",
+			Data: []byte(`{"type":"content_block_delta","delta":{"text":"complete"}}`),
+		}},
+		err: io.ErrUnexpectedEOF,
+	}
+	mockTransformer := &mockInboundTransformer{
+		aggregateResponseBody: []byte(`{"id":"msg_123","type":"message","role":"assistant","content":[{"type":"text","text":"complete"}],"stop_reason":"end_turn"}`),
+		aggregateMeta:         llm.ResponseMeta{ID: "msg_123", Completed: true},
+	}
+	state := &PersistenceState{}
+	persistentStream := NewInboundPersistentStream(
+		ctx,
+		stream,
+		req,
+		&ent.RequestExecution{ID: 1},
+		requestService,
+		mockTransformer,
+		nil,
+		state,
+	)
+
+	require.True(t, persistentStream.Next())
+	persistentStream.Current()
+	require.False(t, persistentStream.Next())
+	require.ErrorIs(t, persistentStream.Err(), io.ErrUnexpectedEOF)
+	persistentStream.AcknowledgeDelivery()
+	require.NoError(t, persistentStream.Close())
+	require.True(t, state.StreamCompleted)
+
+	savedRequest, err := client.Request.Get(ctx, req.ID)
+	require.NoError(t, err)
+	require.Equal(t, request.StatusCompleted, savedRequest.Status)
+}
+
+func TestInboundPersistentStream_Close_UsageWithoutCompletionAfterStreamErrorFailsRequest(t *testing.T) {
+	client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
+	defer client.Close()
+
+	ctx := authz.WithTestBypass(ent.NewContext(context.Background(), client))
+	project := createTestProject(t, ctx, client)
+	ch := createTestChannel(t, ctx, client)
+	_, requestService, _, _ := setupTestServices(t, client)
+	req, err := client.Request.Create().
+		SetProjectID(project.ID).
+		SetChannelID(ch.ID).
+		SetModelID("claude-opus-5-5").
+		SetStatus(request.StatusProcessing).
+		SetRequestBody([]byte(`{"stream":true}`)).
+		SetStream(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	stream := &mockStream{
+		events: []*httpclient.StreamEvent{{
+			Type: "content_block_delta",
+			Data: []byte(`{"type":"content_block_delta","delta":{"text":"partial"}}`),
+		}},
+		err: io.ErrUnexpectedEOF,
+	}
+	transformer := &mockInboundTransformer{
+		aggregateResponseBody: []byte(`{"id":"msg_124","type":"message","role":"assistant","content":[{"type":"text","text":"partial"}]}`),
+		aggregateMeta: llm.ResponseMeta{
+			ID:    "msg_124",
+			Usage: &llm.Usage{CompletionTokens: 1},
+		},
+	}
+	state := &PersistenceState{}
+	persistentStream := NewInboundPersistentStream(
+		ctx,
+		stream,
+		req,
+		&ent.RequestExecution{ID: 1},
+		requestService,
+		transformer,
+		nil,
+		state,
+	)
+
+	require.True(t, persistentStream.Next())
+	persistentStream.Current()
+	require.False(t, persistentStream.Next())
+	require.ErrorIs(t, persistentStream.Err(), io.ErrUnexpectedEOF)
+	require.NoError(t, persistentStream.Close())
+	require.False(t, state.StreamCompleted)
+
+	savedRequest, err := client.Request.Get(ctx, req.ID)
+	require.NoError(t, err)
+	require.Equal(t, request.StatusFailed, savedRequest.Status)
+}
+
+func TestInboundPersistentStream_Close_AnthropicStopReasonAfterStreamErrorCompletesRequest(t *testing.T) {
+	client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
+	defer client.Close()
+
+	ctx := authz.WithTestBypass(ent.NewContext(context.Background(), client))
+	project := createTestProject(t, ctx, client)
+	ch := createTestChannel(t, ctx, client)
+	_, requestService, _, _ := setupTestServices(t, client)
+	req, err := client.Request.Create().
+		SetProjectID(project.ID).
+		SetChannelID(ch.ID).
+		SetModelID("claude-opus-5-5").
+		SetFormat("anthropic/messages").
+		SetStatus(request.StatusProcessing).
+		SetRequestBody([]byte(`{"stream":true}`)).
+		SetStream(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	stream := &mockStream{
+		events: []*httpclient.StreamEvent{
+			{Data: []byte(`{"type":"message_start","message":{"id":"msg_stop","type":"message","role":"assistant","content":[],"model":"claude-opus-5-5"}}`)},
+			{Data: []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}`)},
+			{Data: []byte(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":10,"output_tokens":1}}`)},
+		},
+		err: io.ErrUnexpectedEOF,
+	}
+	state := &PersistenceState{}
+	persistentStream := NewInboundPersistentStream(
+		ctx,
+		stream,
+		req,
+		&ent.RequestExecution{ID: 1},
+		requestService,
+		anthropic.NewInboundTransformer(),
+		nil,
+		state,
+	)
+
+	for persistentStream.Next() {
+		_ = persistentStream.Current()
+	}
+	require.ErrorIs(t, persistentStream.Err(), io.ErrUnexpectedEOF)
+	persistentStream.AcknowledgeDelivery()
+	require.NoError(t, persistentStream.Close())
+
+	savedRequest, err := client.Request.Get(ctx, req.ID)
+	require.NoError(t, err)
+	require.Equal(t, request.StatusCompleted, savedRequest.Status)
+	require.True(t, state.StreamCompleted)
+}
+
+func TestInboundPersistentStream_Close_ResponsesFailureTerminalPersistsOutcome(t *testing.T) {
+	tests := []struct {
+		name           string
+		eventType      string
+		responseBody   string
+		expectedStatus request.Status
+	}{
+		{
+			name:      "failed",
+			eventType: "response.failed",
+			responseBody: `{"id":"resp_failed","status":"failed","output":[],` +
+				`"error":{"type":"server_error","code":"provider_error","message":"provider failed"},` +
+				`"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}`,
+			expectedStatus: request.StatusFailed,
+		},
+		{
+			name:      "incomplete",
+			eventType: "response.incomplete",
+			responseBody: `{"id":"resp_incomplete","status":"incomplete","output":[],` +
+				`"incomplete_details":{"reason":"max_output_tokens"},` +
+				`"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}`,
+			expectedStatus: request.StatusFailed,
+		},
+		{
+			name:      "canceled",
+			eventType: "response.cancelled",
+			responseBody: `{"id":"resp_canceled","status":"canceled","output":[],` +
+				`"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}`,
+			expectedStatus: request.StatusCanceled,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
+			defer client.Close()
+
+			ctx := authz.WithTestBypass(ent.NewContext(context.Background(), client))
+			project := createTestProject(t, ctx, client)
+			ch := createTestChannel(t, ctx, client)
+			_, requestService, systemService, _ := setupTestServices(t, client)
+			require.NoError(t, systemService.SetStoragePolicy(ctx, &biz.StoragePolicy{
+				StoreChunks:       true,
+				StoreRequestBody:  true,
+				StoreResponseBody: true,
+			}))
+
+			req, err := client.Request.Create().
+				SetProjectID(project.ID).
+				SetChannelID(ch.ID).
+				SetModelID("gpt-5").
+				SetStatus(request.StatusProcessing).
+				SetRequestBody([]byte(`{"stream":true}`)).
+				SetStream(true).
+				Save(ctx)
+			require.NoError(t, err)
+
+			event := &httpclient.StreamEvent{
+				Type: tt.eventType,
+				Data: []byte(`{"type":"` + tt.eventType + `","response":` + tt.responseBody + `}`),
+			}
+			stream := &mockStream{
+				events: []*httpclient.StreamEvent{event},
+				err:    io.ErrUnexpectedEOF,
+			}
+			responseID := gjson.Get(tt.responseBody, "id").String()
+			mockTransformer := &mockInboundTransformer{
+				aggregateResponseBody: []byte(tt.responseBody),
+				aggregateMeta: llm.ResponseMeta{
+					ID: responseID,
+					Usage: &llm.Usage{
+						PromptTokens:     10,
+						CompletionTokens: 2,
+						TotalTokens:      12,
+					},
+				},
+			}
+			state := &PersistenceState{}
+			persistentStream := NewInboundPersistentStream(
+				ctx,
+				stream,
+				req,
+				&ent.RequestExecution{ID: 1},
+				requestService,
+				mockTransformer,
+				nil,
+				state,
+			)
+
+			require.True(t, persistentStream.Next())
+			require.Equal(t, event, persistentStream.Current())
+			require.False(t, persistentStream.Next())
+			require.NoError(t, persistentStream.Close())
+			require.False(t, state.StreamCompleted)
+
+			dbReq, err := client.Request.Get(ctx, req.ID)
+			require.NoError(t, err)
+			require.Equal(t, tt.expectedStatus, dbReq.Status)
+			require.Equal(t, responseID, dbReq.ExternalID)
+			require.JSONEq(t, tt.responseBody, string(dbReq.ResponseBody))
+			require.NotEmpty(t, dbReq.ResponseChunks)
+		})
+	}
 }
 
 // TestInboundPersistentStream_Close_WithAggregationError tests the error path:
@@ -398,6 +723,91 @@ func TestIsTerminalStreamEvent_SemanticCompletionInData(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.want, IsTerminalStreamEvent(tt.event))
+		})
+	}
+}
+
+func TestIsTerminalStreamEvent_ResponsesTerminalEvents(t *testing.T) {
+	terminalTypes := []string{
+		"response.completed",
+		"response.failed",
+		"response.incomplete",
+		"response.cancelled",
+	}
+
+	for _, eventType := range terminalTypes {
+		t.Run(eventType+" in SSE metadata", func(t *testing.T) {
+			require.True(t, IsTerminalStreamEvent(&httpclient.StreamEvent{Type: eventType}))
+		})
+		t.Run(eventType+" in JSON data", func(t *testing.T) {
+			require.True(t, IsTerminalStreamEvent(&httpclient.StreamEvent{
+				Data: []byte(`{"type":"` + eventType + `"}`),
+			}))
+		})
+	}
+}
+
+func TestPersistentStreams_StandaloneErrorPersistsFailure(t *testing.T) {
+	for _, event := range []*httpclient.StreamEvent{
+		{Type: "error", Data: []byte(`{"error":{"message":"provider failed"}}`)},
+		{Data: []byte(`{"type":"error","error":{"message":"provider failed"}}`)},
+	} {
+		name := "json_type"
+		if event.Type != "" {
+			name = "sse_type"
+		}
+		t.Run(name, func(t *testing.T) {
+			require.True(t, IsTerminalStreamEvent(event))
+			require.Equal(t, streamTerminalFailed, classifyStreamTerminalEvent(event))
+			for _, aggregationFails := range []bool{false, true} {
+				name := "aggregation_succeeds"
+				if aggregationFails {
+					name = "aggregation_fails"
+				}
+				t.Run(name, func(t *testing.T) {
+					client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
+					defer client.Close()
+					ctx := authz.WithTestBypass(ent.NewContext(t.Context(), client))
+					project := createTestProject(t, ctx, client)
+					channel := createTestChannel(t, ctx, client)
+					_, service, systemService, usageService := setupTestServices(t, client)
+					require.NoError(t, systemService.SetStoragePolicy(ctx, &biz.StoragePolicy{StoreChunks: true, StoreResponseBody: true}))
+					req, err := client.Request.Create().SetProjectID(project.ID).SetChannelID(channel.ID).
+						SetModelID("gpt-5").SetStatus(request.StatusProcessing).
+						SetRequestBody([]byte(`{"stream":true}`)).SetStream(true).Save(ctx)
+					require.NoError(t, err)
+					execution, err := client.RequestExecution.Create().SetRequestID(req.ID).
+						SetProjectID(project.ID).SetChannelID(channel.ID).SetModelID("gpt-5").
+						SetFormat(llm.APIFormatOpenAIResponse.String()).SetStatus(requestexecution.StatusProcessing).
+						SetRequestBody([]byte(`{"stream":true}`)).SetStream(true).Save(ctx)
+					require.NoError(t, err)
+					var aggregateErr error
+					if aggregationFails {
+						aggregateErr = errors.New("no response created")
+					}
+					state := &PersistenceState{}
+					outbound := NewOutboundPersistentStream(ctx, &mockStream{events: []*httpclient.StreamEvent{event}},
+						req, execution, service, usageService, &mockTransformer{aggregatedErr: aggregateErr}, nil, state)
+					inbound := NewInboundPersistentStream(ctx, outbound, req, execution, service,
+						&mockInboundTransformer{aggregateErr: aggregateErr}, nil, state)
+					require.True(t, inbound.Next())
+					require.Equal(t, event, inbound.Current())
+					require.False(t, inbound.Next())
+					require.NoError(t, inbound.Err())
+					require.NoError(t, inbound.Close())
+					require.False(t, state.StreamCompleted)
+					require.Equal(t, streamTerminalFailed, state.OutboundStreamTerminal)
+					savedRequest, err := client.Request.Get(ctx, req.ID)
+					require.NoError(t, err)
+					require.Equal(t, request.StatusFailed, savedRequest.Status)
+					require.Len(t, savedRequest.ResponseChunks, 1)
+					savedExecution, err := client.RequestExecution.Get(ctx, execution.ID)
+					require.NoError(t, err)
+					require.Equal(t, requestexecution.StatusFailed, savedExecution.Status)
+					require.Equal(t, "provider failed", savedExecution.ErrorMessage)
+					require.Len(t, savedExecution.ResponseChunks, 1)
+				})
+			}
 		})
 	}
 }

@@ -1,14 +1,20 @@
 package openai
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+
+	"github.com/tidwall/sjson"
 
 	"github.com/looplj/axonhub/llm"
 )
 
 // TransformerMetadataKeyCitations is the key used to store citations in TransformerMetadata.
 const TransformerMetadataKeyCitations = "citations"
+
+// TransformerMetadataKeyMistralDropIndex marks a tool call whose index must be omitted on the wire.
+const TransformerMetadataKeyMistralDropIndex = "mistral_drop_index"
 
 // Request represents an OpenAI chat completion request.
 // This is a clean OpenAI-specific model without helper fields.
@@ -178,6 +184,14 @@ type Message struct {
 	// Reasoning is used by some providers (e.g., Synthetic) instead of reasoning_content.
 	Reasoning *string `json:"reasoning,omitempty"`
 
+	// ReasoningText is used by GitHub Copilot instead of reasoning_content.
+	// It is only read from responses and normalized into the unified reasoning fields.
+	ReasoningText *string `json:"reasoning_text,omitempty"`
+
+	// ReasoningOpaque is GitHub Copilot's opaque reasoning state.
+	// It is replayed as reasoning_opaque and is not a Gemini thoughtSignature.
+	ReasoningOpaque *string `json:"reasoning_opaque,omitempty"`
+
 	// Annotations contains citation information for the message.
 	// This is used by providers like Perplexity to provide source URLs.
 	Annotations []Annotation `json:"annotations,omitempty"`
@@ -277,6 +291,27 @@ type File struct {
 type ImageURL struct {
 	URL    string  `json:"url"`
 	Detail *string `json:"detail,omitempty"`
+}
+
+func (u *ImageURL) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var url string
+		if err := json.Unmarshal(trimmed, &url); err != nil {
+			return err
+		}
+		u.URL = url
+		u.Detail = nil
+		return nil
+	}
+
+	type imageURL ImageURL
+	var decoded imageURL
+	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+		return err
+	}
+	*u = ImageURL(decoded)
+	return nil
 }
 
 // VideoURL represents a video URL.
@@ -409,10 +444,26 @@ type ToolCall struct {
 	Type     string       `json:"type,omitempty"`
 	Function FunctionCall `json:"function"`
 	Index    int          `json:"index"`
+	// DropIndex omits Index from the marshaled JSON without changing the index tag.
+	DropIndex bool `json:"-"`
 	// ExtraContent carries provider-specific extension fields, such as Gemini OpenAI thought signature.
 	ExtraContent *ToolCallExtraContent `json:"extra_content,omitempty"`
 	// ExtraFields is a compatibility wrapper for payloads that nest extra_content under extra_fields.
 	ExtraFields *ToolCallExtraFields `json:"extra_fields,omitempty"`
+}
+
+func (tc ToolCall) MarshalJSON() ([]byte, error) {
+	type toolCallAlias ToolCall
+
+	encoded, err := json.Marshal(toolCallAlias(tc))
+	if err != nil {
+		return nil, err
+	}
+	if !tc.DropIndex {
+		return encoded, nil
+	}
+
+	return sjson.DeleteBytes(encoded, "index")
 }
 
 // ToolFunction represents a tool function reference.
@@ -424,6 +475,9 @@ type ToolFunction struct {
 type ToolChoice struct {
 	ToolChoice      *string          `json:"tool_choice,omitempty"`
 	NamedToolChoice *NamedToolChoice `json:"named_tool_choice,omitempty"`
+	// AllowedTools carries the mode and tool subset of an "allowed_tools"
+	// choice, which the Chat Completions wire nests under "allowed_tools".
+	AllowedTools *AllowedTools `json:"allowed_tools,omitempty"`
 }
 
 // NamedToolChoice represents a named tool choice.
@@ -432,7 +486,32 @@ type NamedToolChoice struct {
 	Function ToolFunction `json:"function"`
 }
 
+// AllowedTools is the nested object of an "allowed_tools" tool choice.
+// Each entry references a permitted tool with the same shape as a named choice.
+type AllowedTools struct {
+	Mode  *string           `json:"mode,omitempty"`
+	Tools []NamedToolChoice `json:"tools,omitempty"`
+}
+
+// allowedToolsToolChoiceJSON is the Chat Completions wire shape of an
+// "allowed_tools" choice; the mode and tool subset live in a nested object.
+type allowedToolsToolChoiceJSON struct {
+	Type         string        `json:"type"`
+	AllowedTools *AllowedTools `json:"allowed_tools"`
+}
+
 func (t ToolChoice) MarshalJSON() ([]byte, error) {
+	// An allowed_tools choice must keep the nested shape; marshaling it as a
+	// plain named choice would emit an empty function name and drop the subset.
+	if t.NamedToolChoice != nil && t.NamedToolChoice.Type == "allowed_tools" {
+		allowed := t.AllowedTools
+		if allowed == nil {
+			allowed = &AllowedTools{}
+		}
+
+		return json.Marshal(allowedToolsToolChoiceJSON{Type: "allowed_tools", AllowedTools: allowed})
+	}
+
 	if t.ToolChoice != nil {
 		return json.Marshal(t.ToolChoice)
 	}
@@ -446,6 +525,16 @@ func (t *ToolChoice) UnmarshalJSON(data []byte) error {
 	err := json.Unmarshal(data, &str)
 	if err == nil {
 		t.ToolChoice = &str
+		return nil
+	}
+
+	// An allowed_tools choice nests its mode and tool subset; decode it before
+	// the plain named shape, which would silently drop the nested object.
+	var allowed allowedToolsToolChoiceJSON
+	if err := json.Unmarshal(data, &allowed); err == nil && allowed.Type == "allowed_tools" && allowed.AllowedTools != nil {
+		t.NamedToolChoice = &NamedToolChoice{Type: allowed.Type}
+		t.AllowedTools = allowed.AllowedTools
+
 		return nil
 	}
 

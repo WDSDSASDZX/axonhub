@@ -157,6 +157,35 @@ func (f *fakeAdaptiveMetricsProvider) RecordFailure(channelID int) {
 	ch.lastFailureAtMs = &nowMs
 }
 
+// latencyOverlayMetricsProvider serves base metrics with the latency fields
+// taken from a separate provider, so request/failure counters and latency
+// samples can be simulated independently.
+type latencyOverlayMetricsProvider struct {
+	base    ChannelMetricsProvider
+	latency ChannelMetricsProvider
+}
+
+func (p *latencyOverlayMetricsProvider) GetChannelMetrics(ctx context.Context, channelID int) (*biz.AggregatedMetrics, error) {
+	metrics, err := p.base.GetChannelMetrics(ctx, channelID)
+	if err != nil {
+		return nil, err
+	}
+
+	latency, err := p.latency.GetChannelMetrics(ctx, channelID)
+	if err != nil {
+		return nil, err
+	}
+
+	merged := metrics.Clone()
+	merged.StreamingFirstTokenLatencyEWMA = latency.StreamingFirstTokenLatencyEWMA
+	merged.StreamingTokensPerSecondEWMA = latency.StreamingTokensPerSecondEWMA
+	merged.StreamingSampleCount = latency.StreamingSampleCount
+	merged.NonStreamingLatencyEWMA = latency.NonStreamingLatencyEWMA
+	merged.NonStreamingSampleCount = latency.NonStreamingSampleCount
+
+	return merged, nil
+}
+
 func buildSimulationCandidates(weights []int) []*ChannelModelsCandidate {
 	candidates := make([]*ChannelModelsCandidate, 0, len(weights))
 	for i, w := range weights {
@@ -179,17 +208,16 @@ func TestAdaptiveLoadBalancer_Simulation_Healthy_DistributionByWeight(t *testing
 
 	const totalRequests = 1000
 
-	wrr := NewWeightRoundRobinStrategy(metrics)
-	wrr.requestCountCap = int64(totalRequests) // Use large enough cap for simulation
-	wrr.minScore = 0.0                         // Allow scores to drop below default floor for better distribution in simulation
+	wrr := NewWeightRoundRobinStrategy()
 
 	strategies := []LoadBalanceStrategy{
-		NewErrorAwareStrategy(metrics),
+		NewErrorAwareStrategy(),
 		wrr,
-		NewLatencyAwareStrategy(metrics),
+		NewLatencyAwareStrategy(),
 	}
 
-	lb := NewLoadBalancer(&mockSystemService{retryPolicy: &biz.RetryPolicy{Enabled: false}}, nil, strategies...)
+	topK := 1
+	lb := NewLoadBalancer(metrics, nil, strategies...)
 
 	const tickMs = int64(50)
 
@@ -198,7 +226,7 @@ func TestAdaptiveLoadBalancer_Simulation_Healthy_DistributionByWeight(t *testing
 	for range totalRequests {
 		metrics.AdvanceMs(tickMs)
 
-		sorted := lb.Sort(ctx, candidates, "gpt-4", false)
+		sorted := lb.Sort(ctx, candidates, "gpt-4", false, topK)
 		require.Len(t, sorted, 1)
 
 		picked := sorted[0].Channel.ID
@@ -237,22 +265,80 @@ func TestAdaptiveLoadBalancer_Simulation_HighLatencyCanOverrideWeight(t *testing
 	metrics := newFakeAdaptiveMetricsProvider(600)
 
 	strategies := []LoadBalanceStrategy{
-		NewErrorAwareStrategy(metrics),
-		NewWeightRoundRobinStrategy(metrics),
-		NewLatencyAwareStrategy(latencyProvider),
+		NewErrorAwareStrategy(),
+		NewWeightRoundRobinStrategy(),
+		NewLatencyAwareStrategy(),
 	}
 
-	lb := NewLoadBalancer(&mockSystemService{retryPolicy: &biz.RetryPolicy{Enabled: false}}, nil, strategies...)
+	topK := 1
+	lb := NewLoadBalancer(&latencyOverlayMetricsProvider{base: metrics, latency: latencyProvider}, nil, strategies...)
 
 	metrics.AdvanceMs(50)
 
-	sorted := lb.Sort(ctx, candidates, "gpt-4", false)
+	sorted := lb.Sort(ctx, candidates, "gpt-4", false, topK)
 	require.Len(t, sorted, 1)
 	// Channel 0 has ~72pt latency penalty vs channel 1; with both at 0 requests,
 	// WeightRR gives 150 to both, ErrorAware gives 200 to both.
 	// Channel 0: 200 + 150 + 5.33 ≈ 355
 	// Channel 1: 200 + 150 + 77.33 ≈ 427  → channel 1 should win
 	require.NotEqual(t, candidates[0].Channel.ID, sorted[0].Channel.ID)
+}
+
+func TestAdaptiveLoadBalancer_DefaultWeightsRespectHealthAndLatency(t *testing.T) {
+	tests := []struct {
+		name      string
+		configure func(*biz.AggregatedMetrics)
+	}{
+		{
+			name: "healthy channel outranks a recent failure",
+			configure: func(metrics *biz.AggregatedMetrics) {
+				now := time.Now()
+				metrics.LastFailureAt = &now
+				metrics.ConsecutiveFailures = 1
+			},
+		},
+		{
+			name: "fast channel outranks a slow channel",
+			configure: func(metrics *biz.AggregatedMetrics) {
+				metrics.NonStreamingLatencyEWMA = 2800
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lowTraffic := &biz.AggregatedMetrics{
+				NonStreamingLatencyEWMA: 100,
+				NonStreamingSampleCount: 1,
+			}
+			lowTraffic.RequestCount = 1
+			tt.configure(lowTraffic)
+
+			busy := &biz.AggregatedMetrics{
+				NonStreamingLatencyEWMA: 100,
+				NonStreamingSampleCount: 20,
+			}
+			busy.RequestCount = 20
+
+			metrics := &mockMetricsProvider{metrics: map[int]*biz.AggregatedMetrics{
+				1: lowTraffic,
+				2: busy,
+			}}
+			candidates := buildSimulationCandidates([]int{0, 0})
+			topK := 1
+			lb := NewLoadBalancer(metrics, nil,
+				NewErrorAwareStrategy(),
+				NewWeightRoundRobinStrategy(),
+				NewLatencyAwareStrategy(),
+			)
+
+			// Default weights must not amplify the load difference enough to
+			// override the health or latency advantage of the busier channel.
+			sorted := lb.Sort(context.Background(), candidates, "gpt-4", false, topK)
+			require.Len(t, sorted, 1)
+			require.Equal(t, 2, sorted[0].Channel.ID)
+		})
+	}
 }
 
 func TestAdaptiveLoadBalancer_Simulation_ErrorMigrationAndRecovery(t *testing.T) {
@@ -263,12 +349,13 @@ func TestAdaptiveLoadBalancer_Simulation_ErrorMigrationAndRecovery(t *testing.T)
 	metrics := newFakeAdaptiveMetricsProvider(600)
 
 	strategies := []LoadBalanceStrategy{
-		NewErrorAwareStrategy(metrics),
-		NewWeightRoundRobinStrategy(metrics),
-		NewLatencyAwareStrategy(metrics),
+		NewErrorAwareStrategy(),
+		NewWeightRoundRobinStrategy(),
+		NewLatencyAwareStrategy(),
 	}
 
-	lb := NewLoadBalancer(&mockSystemService{retryPolicy: &biz.RetryPolicy{Enabled: false}}, nil, strategies...)
+	topK := 1
+	lb := NewLoadBalancer(metrics, nil, strategies...)
 
 	const (
 		tickMs = int64(50)
@@ -278,7 +365,7 @@ func TestAdaptiveLoadBalancer_Simulation_ErrorMigrationAndRecovery(t *testing.T)
 	for range warmup {
 		metrics.AdvanceMs(tickMs)
 
-		sorted := lb.Sort(ctx, candidates, "gpt-4", false)
+		sorted := lb.Sort(ctx, candidates, "gpt-4", false, topK)
 		require.Len(t, sorted, 1)
 		metrics.RecordSuccess(sorted[0].Channel.ID)
 	}
@@ -297,7 +384,7 @@ func TestAdaptiveLoadBalancer_Simulation_ErrorMigrationAndRecovery(t *testing.T)
 	for range 200 {
 		metrics.AdvanceMs(tickMs)
 
-		sorted := lb.Sort(ctx, candidates, "gpt-4", false)
+		sorted := lb.Sort(ctx, candidates, "gpt-4", false, topK)
 		require.Len(t, sorted, 1)
 		require.NotEqual(t, failingID, sorted[0].Channel.ID)
 		metrics.RecordSuccess(sorted[0].Channel.ID)
@@ -315,7 +402,7 @@ func TestAdaptiveLoadBalancer_Simulation_ErrorMigrationAndRecovery(t *testing.T)
 	for range 50 {
 		metrics.AdvanceMs(tickMs)
 
-		sorted := lb.Sort(ctx, candidates, "gpt-4", false)
+		sorted := lb.Sort(ctx, candidates, "gpt-4", false, topK)
 		require.NotEqual(t, failingID, sorted[0].Channel.ID)
 		metrics.RecordSuccess(sorted[0].Channel.ID)
 	}
@@ -328,7 +415,7 @@ func TestAdaptiveLoadBalancer_Simulation_ErrorMigrationAndRecovery(t *testing.T)
 	for range 2000 {
 		metrics.AdvanceMs(tickMs)
 
-		sorted := lb.Sort(ctx, candidates, "gpt-4", false)
+		sorted := lb.Sort(ctx, candidates, "gpt-4", false, topK)
 		require.Len(t, sorted, 1)
 
 		if sorted[0].Channel.ID == failingID {
@@ -350,11 +437,12 @@ func TestAdaptiveLoadBalancer_Simulation_ErrorAware_DetailedDecay(t *testing.T) 
 	metrics := newFakeAdaptiveMetricsProvider(600)
 
 	strategies := []LoadBalanceStrategy{
-		NewErrorAwareStrategy(metrics),
-		NewWeightRoundRobinStrategy(metrics),
+		NewErrorAwareStrategy(),
+		NewWeightRoundRobinStrategy(),
 	}
 
-	lb := NewLoadBalancer(&mockSystemService{retryPolicy: &biz.RetryPolicy{Enabled: false}}, nil, strategies...)
+	topK := 1
+	lb := NewLoadBalancer(metrics, nil, strategies...)
 
 	ch1 := candidates[0].Channel.ID
 	ch2 := candidates[1].Channel.ID
@@ -371,7 +459,7 @@ func TestAdaptiveLoadBalancer_Simulation_ErrorAware_DetailedDecay(t *testing.T) 
 
 	// ch2 should be picked
 	for range 10 {
-		sorted := lb.Sort(ctx, candidates, "gpt-4", false)
+		sorted := lb.Sort(ctx, candidates, "gpt-4", false, topK)
 		require.Equal(t, ch2, sorted[0].Channel.ID)
 		metrics.RecordSuccess(ch2)
 	}
@@ -387,7 +475,7 @@ func TestAdaptiveLoadBalancer_Simulation_ErrorAware_DetailedDecay(t *testing.T) 
 	// ch2 Total: 200 + 140 = 340
 	// ch1 Total: 180 + 150 = 330
 	// ch2 should still be picked (barely)
-	sorted := lb.Sort(ctx, candidates, "gpt-4", false)
+	sorted := lb.Sort(ctx, candidates, "gpt-4", false, topK)
 	require.Equal(t, ch2, sorted[0].Channel.ID)
 
 	// 3. Advance 1 more minute (total 5 minutes)
@@ -398,7 +486,7 @@ func TestAdaptiveLoadBalancer_Simulation_ErrorAware_DetailedDecay(t *testing.T) 
 	// ch1 Total: 200 + 150 = 350
 	// ch2 Total: 200 + 140 = 340
 	// ch1 should be picked now
-	sorted = lb.Sort(ctx, candidates, "gpt-4", false)
+	sorted = lb.Sort(ctx, candidates, "gpt-4", false, topK)
 	require.Equal(t, ch1, sorted[0].Channel.ID)
 }
 
@@ -410,12 +498,13 @@ func TestAdaptiveLoadBalancer_Simulation_InactivityDecayAllowsComeback(t *testin
 	metrics := newFakeAdaptiveMetricsProvider(600)
 
 	strategies := []LoadBalanceStrategy{
-		NewErrorAwareStrategy(metrics),
-		NewWeightRoundRobinStrategy(metrics),
-		NewLatencyAwareStrategy(metrics),
+		NewErrorAwareStrategy(),
+		NewWeightRoundRobinStrategy(),
+		NewLatencyAwareStrategy(),
 	}
 
-	lb := NewLoadBalancer(&mockSystemService{retryPolicy: &biz.RetryPolicy{Enabled: false}}, nil, strategies...)
+	topK := 1
+	lb := NewLoadBalancer(metrics, nil, strategies...)
 
 	heavyID := candidates[0].Channel.ID
 	for range 2000 {
@@ -424,13 +513,13 @@ func TestAdaptiveLoadBalancer_Simulation_InactivityDecayAllowsComeback(t *testin
 
 	metrics.AdvanceMs(50)
 
-	sorted := lb.Sort(ctx, candidates, "gpt-4", false)
+	sorted := lb.Sort(ctx, candidates, "gpt-4", false, topK)
 	require.Len(t, sorted, 1)
 	require.NotEqual(t, heavyID, sorted[0].Channel.ID)
 
 	metrics.AdvanceMs(30 * 60 * 1000)
 
-	sorted2 := lb.Sort(ctx, candidates, "gpt-4", false)
+	sorted2 := lb.Sort(ctx, candidates, "gpt-4", false, topK)
 	require.Len(t, sorted2, 1)
 	require.Equal(t, heavyID, sorted2[0].Channel.ID)
 }

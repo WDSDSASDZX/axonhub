@@ -230,20 +230,7 @@ func (t *ToolChoice) MarshalJSON() ([]byte, error) {
 		return json.Marshal(*t.Mode)
 	}
 
-	// For other cases, marshal as object
-	type Alias ToolChoice
-
-	return json.Marshal(&struct {
-		Mode  *string      `json:"mode,omitempty"`
-		Type  *string      `json:"type,omitempty"`
-		Name  *string      `json:"name,omitempty"`
-		Tools []ToolOption `json:"tools,omitempty"`
-	}{
-		Mode:  t.Mode,
-		Type:  t.Type,
-		Name:  t.Name,
-		Tools: t.Tools,
-	})
+	return json.Marshal((*ToolChoiceAlias)(t))
 }
 
 // ResponseToolChoice represents tool_choice in responses, which can be a string or object.
@@ -352,6 +339,14 @@ type Input struct {
 	// If both are populated, Text takes precedence during marshaling.
 	Text  *string
 	Items []Item
+
+	// Reminder is the synthetic json_object keyword reminder (when the
+	// response format requires one and the input lacks the keyword). It is
+	// prepended to the final upstream input array, after any raw-only items
+	// are merged back into Items, so it is the first item on every turn
+	// (WebSocket input-prefix stability) without shifting the positions the
+	// raw items were sent at. omitempty keeps it out of the wire format.
+	Reminder *Item `json:"reminder,omitempty"`
 }
 
 func (i *Input) UnmarshalJSON(data []byte) error {
@@ -431,6 +426,13 @@ type URLCitation struct {
 
 const responsesWebSearchCallsTransformerMetadataKey = "openai_responses_web_search_calls"
 const responsesReasoningItemTransformerMetadataKey = "openai_responses_reasoning_item"
+const responsesTerminalDetailsTransformerMetadataKey = "openai_responses_terminal_details"
+
+// Preserve details that cannot be represented by a Chat Completions finish_reason.
+type responsesTerminalDetails struct {
+	Error             *Error                     `json:"error,omitempty"`
+	IncompleteDetails *ResponseIncompleteDetails `json:"incomplete_details,omitempty"`
+}
 
 type responsesReasoningItemMetadata struct {
 	ID   string `json:"id,omitempty"`

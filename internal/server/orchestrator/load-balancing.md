@@ -21,7 +21,7 @@ The load balancing flow now has an accompanying SVG animation (`load-balancing.s
 ### Core Components
 
 1. **LoadBalanceStrategy Interface** - Defines how strategies score channels
-2. **LoadBalancer** - Orchestrates multiple strategies to sort channels
+2. **LoadBalancer** - Orchestrates multiple strategies to sort channels. It fetches each candidate's `AggregatedMetrics` once and passes the same snapshot to every strategy's `Score(ctx, channel, metrics)`. A load balancer built with a nil metrics provider skips the fetch, and metrics-based strategies fall back to a neutral score.
 3. **Strategy Implementations** - Concrete implementations for different prioritization criteria
 
 ### Strategy Pattern
@@ -61,7 +61,7 @@ The load balancing system uses the Strategy pattern to make the prioritization l
 
 **Implementation**:
 ```go
-NewErrorAwareStrategy(channelService)
+NewErrorAwareStrategy()
 ```
 
 ### 2. WeightStrategy (Priority: 0-100 points)
@@ -80,19 +80,19 @@ NewErrorAwareStrategy(channelService)
 **Cons**:
 - Static; does not react to live performance or load unless weights are manually updated.
 
-### 3. WeightRoundRobinStrategy (Priority: 10-200 points)
+### 3. WeightRoundRobinStrategy (Priority: 0-150 points)
 
 **Purpose**: Blends historic request distribution with admin-defined weights.
 
 **Algorithm**:
-1. Fetches `AggregatedMetrics` for each channel.
-2. Uses exponential decay on request counts to compute a round-robin component (0-150). Idle channels decay quickly back toward the maximum.
-3. Normalizes `OrderingWeight` (0-100) to a weight component (0-50).
-4. Sums both components, clamping to a minimum of 10 points to keep every healthy channel in contention.
+1. Reads the channel's `AggregatedMetrics` snapshot provided by the load balancer.
+2. Normalizes the sliding-window request count by `OrderingWeight` (non-positive values use the default effective weight of 100 to preserve the scoring scale relative to health and latency signals).
+3. Computes `150 / (1 + normalizedCount / 150)`, which stays strictly decreasing without a count cap or score floor.
+4. Lets the shared sliding window expire old load; the strategy does not apply a second inactivity decay.
 
 **Pros**:
 - Prevents hot channels from monopolizing requests while still honoring business priorities.
-- Built-in inactivity decay means new channels warm up quickly even if they start empty.
+- New or underused channels receive a higher score immediately.
 
 **Cons**:
 - Requires metrics storage similar to ErrorAwareStrategy.
@@ -116,13 +116,15 @@ NewErrorAwareStrategy(channelService)
 The `DefaultChannelSelector` uses these strategies in order:
 
 ```go
-loadBalancer := NewLoadBalancer(
-    NewErrorAwareStrategy(channelService),                          // Health
-    NewWeightRoundRobinStrategy(channelService),                    // Fairness + admin weight
-    NewLatencyAwareStrategy(channelService),                        // Streaming FTTL/TPS or non-streaming latency
-    NewRateLimitAwareStrategy(rateLimitTracker, connectionTracker), // Rate limits + concurrency fallback
+loadBalancer := NewLoadBalancer(channelService, channelService, // metrics provider, selection tracker
+    NewErrorAwareStrategy(),                                        // Health
+    NewWeightRoundRobinStrategy(),                                  // Fairness + admin weight
+    NewLatencyAwareStrategy(),                                      // Streaming FTTL/TPS or non-streaming latency
+    NewRateLimitAwareStrategy(rateLimitTracker, limiterManager),    // Rate limits + concurrency
 )
 ```
+
+The number of candidates to rank (top k) is passed to `Sort` by `LoadBalancedSelector`, derived from the request's retry policy snapshot: `1 + MaxChannelRetries` when retry is enabled, otherwise 1.
 
 The selector wraps this load balancer with `WithTraceStickyLoadBalancedSelector`, which performs trace/thread affinity before score-based sorting.
 

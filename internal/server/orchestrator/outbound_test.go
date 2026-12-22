@@ -28,6 +28,7 @@ import (
 	"github.com/looplj/axonhub/llm/pipeline/cc"
 	"github.com/looplj/axonhub/llm/streams"
 	"github.com/looplj/axonhub/llm/transformer"
+	"github.com/looplj/axonhub/llm/transformer/anthropic"
 )
 
 // mockTransformer is a simple mock transformer for testing.
@@ -157,6 +158,60 @@ func TestPersistentOutboundTransformer_TransformRequest_ReasoningEffortMapping(t
 			require.Equal(t, tt.wantSecondRole, gjson.GetBytes(httpRequest.Body, "messages.1.role").String())
 		})
 	}
+}
+
+func TestPersistentOutboundTransformer_TransformRequest_UsesModelCardOutputLimit(t *testing.T) {
+	outbound, err := anthropic.NewOutboundTransformer("https://api.anthropic.com", "test-api-key")
+	require.NoError(t, err)
+
+	channel := &biz.Channel{
+		Channel:  &ent.Channel{ID: 1, Name: "anthropic"},
+		Outbound: outbound,
+		Outbounds: map[string]transformer.Outbound{
+			llm.APIFormatAnthropicMessage.String(): outbound,
+		},
+	}
+	processor := &PersistentOutboundTransformer{
+		wrapped: outbound,
+		state: &PersistenceState{
+			OriginalModel: "glm-5.3",
+			ChannelModelsCandidates: []*ChannelModelsCandidate{{
+				Channel:          channel,
+				Models:           []biz.ChannelModelEntry{{RequestModel: "glm-5.3", ActualModel: "glm-5.3"}},
+				APIFormat:        llm.APIFormatAnthropicMessage.String(),
+				DefaultMaxTokens: 131072,
+			}},
+		},
+	}
+
+	t.Run("injects model card output limit when client omitted max_tokens", func(t *testing.T) {
+		request := &llm.Request{
+			Model: "glm-5.3",
+			Messages: []llm.Message{
+				{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("hello")}},
+			},
+		}
+
+		httpRequest, err := processor.TransformRequest(context.Background(), request)
+		require.NoError(t, err)
+		require.Equal(t, int64(131072), gjson.GetBytes(httpRequest.Body, "max_tokens").Int())
+		require.Nil(t, request.MaxTokens)
+		require.Nil(t, request.TransformOptions.DefaultMaxTokens)
+	})
+
+	t.Run("keeps client max_tokens", func(t *testing.T) {
+		request := &llm.Request{
+			Model:     "glm-5.3",
+			MaxTokens: lo.ToPtr(int64(1024)),
+			Messages: []llm.Message{
+				{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("hello")}},
+			},
+		}
+
+		httpRequest, err := processor.TransformRequest(context.Background(), request)
+		require.NoError(t, err)
+		require.Equal(t, int64(1024), gjson.GetBytes(httpRequest.Body, "max_tokens").Int())
+	})
 }
 
 func TestPersistentOutboundTransformer_TransformRequest_AppliesSystemCompatibilityPerAttempt(t *testing.T) {
@@ -349,6 +404,8 @@ func TestPersistentOutboundTransformer_PrepareForRetry(t *testing.T) {
 		processor := &PersistentOutboundTransformer{
 			wrapped: &mockTransformer{},
 			state: &PersistenceState{
+				StreamCompleted:        true,
+				OutboundStreamTerminal: streamTerminalFailed,
 				CurrentCandidate: &ChannelModelsCandidate{
 					Channel: channel,
 					Models: []biz.ChannelModelEntry{
@@ -368,6 +425,8 @@ func TestPersistentOutboundTransformer_PrepareForRetry(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, processor.state.CurrentModelIndex)
 		require.Nil(t, processor.state.RequestExec)
+		require.False(t, processor.state.StreamCompleted)
+		require.Equal(t, streamTerminalNone, processor.state.OutboundStreamTerminal)
 	})
 
 	t.Run("multiple models, retry should trigger 'reuse same model' logic", func(t *testing.T) {
@@ -663,7 +722,8 @@ func TestPersistentOutboundTransformer_TransformRequest_ResetsStreamCompletedFor
 	processor := &PersistentOutboundTransformer{
 		wrapped: &mockTransformer{},
 		state: &PersistenceState{
-			StreamCompleted: true,
+			StreamCompleted:        true,
+			OutboundStreamTerminal: streamTerminalFailed,
 			ChannelModelsCandidates: []*ChannelModelsCandidate{
 				{Channel: channel, Priority: 0, Models: []biz.ChannelModelEntry{{RequestModel: "gpt-4", ActualModel: "gpt-4"}}},
 			},
@@ -686,6 +746,7 @@ func TestPersistentOutboundTransformer_TransformRequest_ResetsStreamCompletedFor
 	_, err := processor.TransformRequest(ctx, llmRequest)
 	require.NoError(t, err)
 	require.False(t, processor.state.StreamCompleted)
+	require.Equal(t, streamTerminalNone, processor.state.OutboundStreamTerminal)
 }
 
 func TestPersistentOutboundTransformer_CanRetry(t *testing.T) {
@@ -757,7 +818,7 @@ func TestPersistentOutboundTransformer_CanRetry(t *testing.T) {
 		require.False(t, outbound.CanRetry(errSkipCandidateByCircuitBreaker))
 	})
 
-	t.Run("sticky candidate should not trigger same-channel retry", func(t *testing.T) {
+	t.Run("sticky candidate follows normal same-channel retry rules", func(t *testing.T) {
 		outbound := &PersistentOutboundTransformer{
 			wrapped: &mockTransformer{},
 			state: &PersistenceState{
@@ -766,13 +827,20 @@ func TestPersistentOutboundTransformer_CanRetry(t *testing.T) {
 					TraceSticky: true,
 					Models: []biz.ChannelModelEntry{
 						{RequestModel: "gpt-4", ActualModel: "gpt-4"},
-						{RequestModel: "gpt-4", ActualModel: "gpt-4-alternative"},
 					},
 				},
 			},
 		}
 
-		require.False(t, outbound.CanRetry(retryableErr))
+		require.True(t, outbound.CanRetry(&httpclient.Error{StatusCode: http.StatusInternalServerError}))
+		require.True(t, outbound.CanRetry(pipeline.ErrEmptyResponse))
+		require.False(t, outbound.CanRetry(nonRetryableErr))
+		require.False(t, outbound.CanRetry(&httpclient.Error{StatusCode: http.StatusTooManyRequests}))
+		require.False(t, outbound.CanRetry(errSkipCandidateByCircuitBreaker))
+
+		outbound.state.CurrentCandidate.Models = append(outbound.state.CurrentCandidate.Models,
+			biz.ChannelModelEntry{RequestModel: "gpt-4", ActualModel: "gpt-4-alternative"})
+		require.True(t, outbound.CanRetry(nonRetryableErr), "sticky channels can retry another mapped model")
 	})
 
 	t.Run("auto-aggregate empty errors are retryable", func(t *testing.T) {
@@ -794,6 +862,39 @@ func TestPersistentOutboundTransformer_CanRetry(t *testing.T) {
 
 			require.True(t, outbound.CanRetry(retryErr))
 		}
+	})
+
+	// A channel that lists 429 asks for a same-channel retry on a rate limit. The
+	// candidate keeps a single mapped model so the decision is about the 429
+	// branch itself — with a second model the retry is also allowed for "try the
+	// next mapped model".
+	t.Run("a channel that lists 429 opts a rate limit into same-channel retry", func(t *testing.T) {
+		optInChannel := &biz.Channel{
+			Channel: &ent.Channel{
+				ID:       2,
+				Name:     "opt-in-channel",
+				Settings: &objects.ChannelSettings{RetryableStatusCodes: []int{http.StatusTooManyRequests}},
+			},
+			Outbound: &mockTransformer{},
+		}
+		newOutbound := func(ch *biz.Channel) *PersistentOutboundTransformer {
+			return &PersistentOutboundTransformer{
+				wrapped: &mockTransformer{},
+				state: &PersistenceState{
+					CurrentCandidate: &ChannelModelsCandidate{
+						Channel: ch,
+						Models:  []biz.ChannelModelEntry{{RequestModel: "gpt-4", ActualModel: "gpt-4"}},
+					},
+				},
+			}
+		}
+
+		require.True(t, newOutbound(optInChannel).CanRetry(&httpclient.Error{StatusCode: http.StatusTooManyRequests}))
+		require.True(t, newOutbound(optInChannel).CanRetry(&llm.ResponseError{StatusCode: http.StatusTooManyRequests}))
+
+		// Without 429 in the list a rate limit still switches channels.
+		require.False(t, newOutbound(channel).CanRetry(&httpclient.Error{StatusCode: http.StatusTooManyRequests}))
+		require.False(t, newOutbound(channel).CanRetry(&llm.ResponseError{StatusCode: http.StatusTooManyRequests}))
 	})
 }
 
@@ -845,9 +946,46 @@ func TestShouldForceStreamingForCandidate(t *testing.T) {
 	})
 }
 
+func TestPersistentOutboundTransformer_TransformRequest_PreservesNonStreaming(t *testing.T) {
+	outbound, err := anthropic.NewOutboundTransformer("https://api.example.com", "test-api-key")
+	require.NoError(t, err)
+
+	channel := &biz.Channel{
+		Channel:  &ent.Channel{ID: 1, Name: "custom-anthropic"},
+		Outbound: outbound,
+		Outbounds: map[string]transformer.Outbound{
+			llm.APIFormatAnthropicMessage.String(): outbound,
+		},
+	}
+	processor := &PersistentOutboundTransformer{
+		wrapped: outbound,
+		state: &PersistenceState{
+			OriginalModel: "MiniMax-M2.7",
+			ChannelModelsCandidates: []*ChannelModelsCandidate{{
+				Channel:   channel,
+				Models:    []biz.ChannelModelEntry{{RequestModel: "MiniMax-M2.7", ActualModel: "MiniMax-M2.7"}},
+				APIFormat: llm.APIFormatAnthropicMessage.String(),
+			}},
+		},
+	}
+	request := &llm.Request{
+		Model:     "MiniMax-M2.7",
+		APIFormat: llm.APIFormatAnthropicMessage,
+		Messages: []llm.Message{{
+			Role:    "user",
+			Content: llm.MessageContent{Content: lo.ToPtr("Hi")},
+		}},
+	}
+
+	httpRequest, err := processor.TransformRequest(context.Background(), request)
+	require.NoError(t, err)
+	require.True(t, gjson.GetBytes(httpRequest.Body, "stream").Exists())
+	require.False(t, gjson.GetBytes(httpRequest.Body, "stream").Bool())
+}
+
 func TestIsCompletedAggregatedOutboundResponse(t *testing.T) {
 	t.Run("usage with completion tokens means completed", func(t *testing.T) {
-		require.True(t, isCompletedAggregated(llm.ResponseMeta{Usage: &llm.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}}))
+		require.False(t, isCompletedAggregated(llm.ResponseMeta{Usage: &llm.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}}))
 	})
 
 	t.Run("usage with zero completion tokens is not completed", func(t *testing.T) {
@@ -856,6 +994,7 @@ func TestIsCompletedAggregatedOutboundResponse(t *testing.T) {
 
 	t.Run("response id without usage is not completed", func(t *testing.T) {
 		require.False(t, isCompletedAggregated(llm.ResponseMeta{ID: "resp_123"}))
+		require.True(t, isCompletedAggregated(llm.ResponseMeta{Completed: true}))
 	})
 
 	t.Run("explicit completed flag is completed", func(t *testing.T) {
@@ -904,6 +1043,9 @@ func (s *sliceEventStream) Close() error {
 	return nil
 }
 
+// TestOutboundPersistentStream_Close_AggregatedResponsesCompletionHandling
+// verifies that aggregated Responses chunks and terminal events produce the
+// correct request execution completion status.
 func TestOutboundPersistentStream_Close_AggregatedResponsesCompletionHandling(t *testing.T) {
 	ctx := context.Background()
 	ctx = authz.WithTestBypass(ctx)
@@ -973,6 +1115,63 @@ func TestOutboundPersistentStream_Close_AggregatedResponsesCompletionHandling(t 
 		// Incomplete streams must still persist buffered chunks for debugging.
 		require.Len(t, dbExec.ResponseChunks, 1, "failed execution should keep response_chunks in DB")
 	})
+	t.Run("response failure terminal is not completed", func(t *testing.T) {
+		client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
+		defer client.Close()
+
+		ctx := ent.NewContext(ctx, client)
+		project := createTestProject(t, ctx, client)
+		ch := createTestChannel(t, ctx, client)
+		_, requestService, _, usageLogService := setupTestServices(t, client)
+
+		req, err := client.Request.Create().
+			SetProjectID(project.ID).
+			SetChannelID(ch.ID).
+			SetModelID("gpt-4.1").
+			SetStatus(request.StatusPending).
+			SetRequestBody([]byte(`{"stream":true}`)).
+			Save(ctx)
+		require.NoError(t, err)
+
+		exec, err := client.RequestExecution.Create().
+			SetRequestID(req.ID).
+			SetProjectID(project.ID).
+			SetChannelID(ch.ID).
+			SetModelID("gpt-4.1").
+			SetRequestBody([]byte(`{"stream":true}`)).
+			SetFormat("openai/responses").
+			SetStatus(requestexecution.StatusPending).
+			SetStream(true).
+			Save(ctx)
+		require.NoError(t, err)
+
+		stream := &sliceEventStream{
+			events: []*httpclient.StreamEvent{{
+				Type: "response.failed",
+				Data: []byte(`{"type":"response.failed","response":{"id":"resp_failed","status":"failed"}}`),
+			}},
+		}
+		transformer := &mockTransformer{
+			apiFormat:          llm.APIFormatOpenAIResponse,
+			aggregatedResponse: []byte(`{"id":"resp_failed","status":"completed"}`),
+			aggregatedMeta: llm.ResponseMeta{
+				ID:    "resp_failed",
+				Usage: &llm.Usage{CompletionTokens: 1},
+			},
+		}
+		state := &PersistenceState{}
+
+		persistentStream := NewOutboundPersistentStream(ctx, stream, req, exec, requestService, usageLogService, transformer, nil, state)
+		require.True(t, persistentStream.Next())
+		_ = persistentStream.Current()
+		require.False(t, state.StreamCompleted)
+		require.NoError(t, persistentStream.Close())
+
+		dbExec, err := client.RequestExecution.Get(ctx, exec.ID)
+		require.NoError(t, err)
+		require.Equal(t, requestexecution.StatusFailed, dbExec.Status)
+		require.NotEqual(t, requestexecution.StatusCompleted, dbExec.Status)
+	})
 
 	t.Run("aggregated completed response without terminal event is completed", func(t *testing.T) {
 		client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
@@ -1012,7 +1211,8 @@ func TestOutboundPersistentStream_Close_AggregatedResponsesCompletionHandling(t 
 			apiFormat:          llm.APIFormatOpenAIResponse,
 			aggregatedResponse: aggregated,
 			aggregatedMeta: llm.ResponseMeta{
-				ID: "resp_456",
+				ID:        "resp_456",
+				Completed: true,
 				Usage: &llm.Usage{
 					PromptTokens:     10,
 					CompletionTokens: 2,
@@ -1033,10 +1233,10 @@ func TestOutboundPersistentStream_Close_AggregatedResponsesCompletionHandling(t 
 		require.Equal(t, requestexecution.StatusCompleted, dbExec.Status)
 		require.JSONEq(t, string(aggregated), string(dbExec.ResponseBody))
 		require.Equal(t, "resp_456", dbExec.ExternalID)
-		require.True(t, state.StreamCompleted)
+		require.False(t, state.StreamCompleted)
 	})
 
-	t.Run("canceled client with aggregated completed response is still completed", func(t *testing.T) {
+	t.Run("canceled client with aggregated response remains canceled", func(t *testing.T) {
 		client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
 		defer client.Close()
 
@@ -1096,13 +1296,12 @@ func TestOutboundPersistentStream_Close_AggregatedResponsesCompletionHandling(t 
 
 		dbExec, err := client.RequestExecution.Get(baseCtx, exec.ID)
 		require.NoError(t, err)
-		require.Equal(t, requestexecution.StatusCompleted, dbExec.Status)
-		require.JSONEq(t, string(aggregated), string(dbExec.ResponseBody))
-		require.Equal(t, "resp_codex_like", dbExec.ExternalID)
-		require.True(t, state.StreamCompleted)
+		require.Equal(t, requestexecution.StatusCanceled, dbExec.Status)
+		require.NotEqual(t, "resp_codex_like", dbExec.ExternalID)
+		require.False(t, state.StreamCompleted)
 	})
 
-	t.Run("canceled client after finish reason is still completed without done or usage", func(t *testing.T) {
+	t.Run("canceled client after finish reason remains completed from terminal evidence", func(t *testing.T) {
 		client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
 		defer client.Close()
 
@@ -1148,7 +1347,7 @@ func TestOutboundPersistentStream_Close_AggregatedResponsesCompletionHandling(t 
 		persistentStream := NewOutboundPersistentStream(requestCtx, stream, req, exec, requestService, usageLogService, transformer, nil, state)
 		require.True(t, persistentStream.Next())
 		require.Equal(t, finalChunk, persistentStream.Current())
-		require.True(t, state.StreamCompleted)
+		require.False(t, state.StreamCompleted)
 
 		// Simulate the agent closing its SSE request immediately after consuming
 		// the final semantic response, before a trailing [DONE] can be consumed.
@@ -1161,6 +1360,331 @@ func TestOutboundPersistentStream_Close_AggregatedResponsesCompletionHandling(t 
 		require.Empty(t, dbExec.ErrorMessage)
 		require.JSONEq(t, string(aggregated), string(dbExec.ResponseBody))
 	})
+}
+
+func TestOutboundPersistentStream_Close_AnthropicStopReasonAfterStreamErrorCompletesExecution(t *testing.T) {
+	ctx := authz.WithTestBypass(context.Background())
+	client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
+	defer client.Close()
+
+	ctx = ent.NewContext(ctx, client)
+	project := createTestProject(t, ctx, client)
+	ch := createTestChannel(t, ctx, client)
+	_, requestService, _, usageLogService := setupTestServices(t, client)
+	req, err := client.Request.Create().
+		SetProjectID(project.ID).
+		SetChannelID(ch.ID).
+		SetModelID("claude-opus-5-5").
+		SetStatus(request.StatusPending).
+		SetRequestBody([]byte(`{"stream":true}`)).
+		Save(ctx)
+	require.NoError(t, err)
+	exec, err := client.RequestExecution.Create().
+		SetRequestID(req.ID).
+		SetProjectID(project.ID).
+		SetChannelID(ch.ID).
+		SetModelID("claude-opus-5-5").
+		SetRequestBody([]byte(`{"stream":true}`)).
+		SetFormat("anthropic/messages").
+		SetStatus(requestexecution.StatusPending).
+		SetStream(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	stream := &sliceEventStream{
+		events: []*httpclient.StreamEvent{
+			{Data: []byte(`{"type":"message_start","message":{"id":"msg_stop","type":"message","role":"assistant","content":[],"model":"claude-opus-5-5"}}`)},
+			{Data: []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}`)},
+			{Data: []byte(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":10,"output_tokens":1}}`)},
+		},
+		err: io.ErrUnexpectedEOF,
+	}
+	outbound, err := anthropic.NewOutboundTransformer("https://api.anthropic.com", "test-key")
+	require.NoError(t, err)
+	state := &PersistenceState{}
+	persistentStream := NewOutboundPersistentStream(ctx, stream, req, exec, requestService, usageLogService, outbound, nil, state)
+
+	for persistentStream.Next() {
+		_ = persistentStream.Current()
+	}
+	require.ErrorIs(t, persistentStream.Err(), io.ErrUnexpectedEOF)
+	require.NoError(t, persistentStream.Close())
+
+	savedExec, err := client.RequestExecution.Get(ctx, exec.ID)
+	require.NoError(t, err)
+	require.Equal(t, requestexecution.StatusCompleted, savedExec.Status)
+	require.Equal(t, "msg_stop", savedExec.ExternalID)
+	require.False(t, state.StreamCompleted)
+}
+
+func TestOutboundPersistentStream_Close_ResponsesTerminalPersistsOutcome(t *testing.T) {
+	tests := []struct {
+		name             string
+		eventType        string
+		responseBody     string
+		expectedStatus   requestexecution.Status
+		expectedError    string
+		channelSuccess   bool
+		channelCanceled  bool
+		channelErrorCode int
+	}{
+		{
+			name:      "failed",
+			eventType: "response.failed",
+			responseBody: `{"id":"resp_failed","status":"failed","output":[],` +
+				`"error":{"type":"server_error","code":"provider_error","message":"provider failed"},` +
+				`"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}`,
+			expectedStatus:   requestexecution.StatusFailed,
+			expectedError:    "provider failed",
+			channelErrorCode: 500,
+		},
+		{
+			name:      "incomplete",
+			eventType: "response.incomplete",
+			responseBody: `{"id":"resp_incomplete","status":"incomplete","output":[],` +
+				`"incomplete_details":{"reason":"max_output_tokens"},` +
+				`"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}`,
+			expectedStatus: requestexecution.StatusFailed,
+			expectedError:  "max_output_tokens",
+			channelSuccess: true,
+		},
+		{
+			name:      "content filter",
+			eventType: "response.incomplete",
+			responseBody: `{"id":"resp_filtered","status":"incomplete","output":[],` +
+				`"incomplete_details":{"reason":"content_filter"}}`,
+			expectedStatus: requestexecution.StatusFailed,
+			expectedError:  "content_filter",
+			channelSuccess: true,
+		},
+		{
+			name:      "completed event with incomplete status",
+			eventType: "response.completed",
+			responseBody: `{"id":"resp_incomplete_status","status":"incomplete","output":[],` +
+				`"incomplete_details":{"reason":"max_output_tokens"}}`,
+			expectedStatus: requestexecution.StatusFailed,
+			expectedError:  "max_output_tokens",
+			channelSuccess: true,
+		},
+		{
+			name:      "canceled",
+			eventType: "response.cancelled",
+			responseBody: `{"id":"resp_canceled","status":"canceled","output":[],` +
+				`"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}`,
+			expectedStatus:  requestexecution.StatusCanceled,
+			expectedError:   "canceled",
+			channelCanceled: true,
+		},
+		{
+			name:            "completed event with canceled status and no details",
+			eventType:       "response.completed",
+			responseBody:    `{"id":"resp_canceled_status","status":"canceled","output":[]}`,
+			expectedStatus:  requestexecution.StatusCanceled,
+			expectedError:   "canceled",
+			channelCanceled: true,
+		},
+		{
+			name:           "completed event with incomplete status and no details",
+			eventType:      "response.completed",
+			responseBody:   `{"id":"resp_incomplete_status","status":"incomplete","output":[]}`,
+			expectedStatus: requestexecution.StatusFailed,
+			expectedError:  "incomplete",
+			channelSuccess: true,
+		},
+		{
+			name:             "completed event with failed status and no details",
+			eventType:        "response.completed",
+			responseBody:     `{"id":"resp_failed_status","status":"failed","output":[]}`,
+			expectedStatus:   requestexecution.StatusFailed,
+			expectedError:    "failed",
+			channelErrorCode: 500,
+		},
+		{
+			name:            "canceled status with provider error message",
+			eventType:       "response.completed",
+			responseBody:    `{"id":"resp_canceled_message","status":"canceled","output":[],"error":{"message":"canceled by provider"}}`,
+			expectedStatus:  requestexecution.StatusCanceled,
+			expectedError:   "canceled by provider",
+			channelCanceled: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
+			defer client.Close()
+
+			ctx := authz.WithTestBypass(ent.NewContext(context.Background(), client))
+			project := createTestProject(t, ctx, client)
+			ch := createTestChannel(t, ctx, client)
+			_, requestService, systemService, usageLogService := setupTestServices(t, client)
+			require.NoError(t, systemService.SetStoragePolicy(ctx, &biz.StoragePolicy{
+				StoreChunks:       true,
+				StoreRequestBody:  true,
+				StoreResponseBody: true,
+			}))
+
+			req, err := client.Request.Create().
+				SetProjectID(project.ID).
+				SetChannelID(ch.ID).
+				SetModelID("gpt-5").
+				SetStatus(request.StatusProcessing).
+				SetRequestBody([]byte(`{"stream":true}`)).
+				SetStream(true).
+				Save(ctx)
+			require.NoError(t, err)
+			exec, err := client.RequestExecution.Create().
+				SetRequestID(req.ID).
+				SetProjectID(project.ID).
+				SetChannelID(ch.ID).
+				SetModelID("gpt-5").
+				SetFormat(llm.APIFormatOpenAIResponse.String()).
+				SetStatus(requestexecution.StatusProcessing).
+				SetRequestBody([]byte(`{"stream":true}`)).
+				SetStream(true).
+				Save(ctx)
+			require.NoError(t, err)
+
+			event := &httpclient.StreamEvent{
+				Type: tt.eventType,
+				Data: []byte(`{"type":"` + tt.eventType + `","response":` + tt.responseBody + `}`),
+			}
+			stream := &sliceEventStream{
+				events: []*httpclient.StreamEvent{event},
+				err:    io.ErrUnexpectedEOF,
+			}
+			responseID := gjson.Get(tt.responseBody, "id").String()
+			transformer := &mockTransformer{
+				apiFormat:          llm.APIFormatOpenAIResponse,
+				aggregatedResponse: []byte(tt.responseBody),
+				aggregatedMeta: llm.ResponseMeta{
+					ID: responseID,
+					Usage: &llm.Usage{
+						PromptTokens:     10,
+						CompletionTokens: 2,
+						TotalTokens:      12,
+					},
+				},
+			}
+			perf := &biz.PerformanceRecord{StartTime: time.Now(), Stream: true}
+			state := &PersistenceState{Perf: perf}
+			persistentStream := NewOutboundPersistentStream(
+				ctx,
+				stream,
+				req,
+				exec,
+				requestService,
+				usageLogService,
+				transformer,
+				perf,
+				state,
+			)
+
+			require.True(t, persistentStream.Next())
+			require.Equal(t, event, persistentStream.Current())
+			require.False(t, persistentStream.Next())
+			require.NoError(t, persistentStream.Close())
+			require.False(t, state.StreamCompleted)
+			require.True(t, perf.RequestCompleted)
+			require.Equal(t, tt.channelSuccess, perf.Success)
+			require.Equal(t, tt.channelCanceled, perf.Canceled)
+			require.Equal(t, tt.channelErrorCode, perf.ResponseStatusCode)
+			if tt.channelErrorCode == 0 {
+				require.Empty(t, perf.ErrorMessage)
+			} else {
+				require.Equal(t, tt.expectedError, perf.ErrorMessage)
+			}
+
+			dbExec, err := client.RequestExecution.Get(ctx, exec.ID)
+			require.NoError(t, err)
+			require.Equal(t, tt.expectedStatus, dbExec.Status)
+			require.Equal(t, tt.expectedError, dbExec.ErrorMessage)
+			require.Equal(t, responseID, dbExec.ExternalID)
+			require.JSONEq(t, tt.responseBody, string(dbExec.ResponseBody))
+			require.NotEmpty(t, dbExec.ResponseChunks)
+		})
+	}
+}
+
+func TestOutboundPersistentStream_Close_AggregationErrorPreservesTerminal(t *testing.T) {
+	tests := []struct {
+		name           string
+		eventType      string
+		details        string
+		expectedStatus requestexecution.Status
+		expectedError  string
+	}{
+		{"completed", "response.completed", "", requestexecution.StatusCompleted, ""},
+		{"failed", "response.failed", `,"error":{"message":"provider failed"}`, requestexecution.StatusFailed, "provider failed"},
+		{"incomplete", "response.incomplete", `,"incomplete_details":{"reason":"max_output_tokens"}`, requestexecution.StatusFailed, "max_output_tokens"},
+		{"canceled", "response.cancelled", "", requestexecution.StatusCanceled, "canceled"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
+			defer client.Close()
+			ctx := authz.WithTestBypass(ent.NewContext(t.Context(), client))
+			streamCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			project := createTestProject(t, ctx, client)
+			channel := createTestChannel(t, ctx, client)
+			_, requestService, systemService, usageLogService := setupTestServices(t, client)
+			require.NoError(t, systemService.SetStoragePolicy(ctx, &biz.StoragePolicy{
+				StoreChunks: true, StoreRequestBody: true, StoreResponseBody: true,
+			}))
+			req, err := client.Request.Create().
+				SetProjectID(project.ID).SetChannelID(channel.ID).SetModelID("gpt-5").
+				SetStatus(request.StatusProcessing).SetRequestBody([]byte(`{"stream":true}`)).
+				SetStream(true).Save(ctx)
+			require.NoError(t, err)
+			execution, err := client.RequestExecution.Create().
+				SetRequestID(req.ID).SetProjectID(project.ID).SetChannelID(channel.ID).SetModelID("gpt-5").
+				SetFormat(llm.APIFormatOpenAIResponse.String()).SetStatus(requestexecution.StatusProcessing).
+				SetRequestBody([]byte(`{"stream":true}`)).SetExternalID("resp_existing").
+				SetResponseBody([]byte(`{"existing":true}`)).SetStream(true).Save(ctx)
+			require.NoError(t, err)
+
+			event := &httpclient.StreamEvent{
+				Type: tt.eventType,
+				Data: []byte(`{"type":"` + tt.eventType + `","response":{"id":"resp_existing"` + tt.details + `}}`),
+			}
+			// A failed aggregation may return partial data. Do not persist it or
+			// charge usage from it; the raw chunks remain available for diagnosis.
+			transformer := &mockTransformer{
+				aggregatedErr:      fmt.Errorf("cannot aggregate response"),
+				aggregatedResponse: []byte(`{"partial":true}`),
+				aggregatedMeta: llm.ResponseMeta{
+					ID: "partial-id", Usage: &llm.Usage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12},
+				},
+			}
+			perf := &biz.PerformanceRecord{
+				StartTime: time.Now().Add(-time.Second), FirstTokenTime: lo.ToPtr(time.Now().Add(-500 * time.Millisecond)), Stream: true,
+			}
+			stream := NewOutboundPersistentStream(streamCtx, &sliceEventStream{
+				events: []*httpclient.StreamEvent{event}, err: io.ErrUnexpectedEOF,
+			}, req, execution, requestService, usageLogService, transformer, perf, &PersistenceState{})
+			require.True(t, stream.Next())
+			stream.Current()
+			require.False(t, stream.Next())
+			cancel()
+			require.NoError(t, stream.Close())
+
+			saved, err := client.RequestExecution.Get(ctx, execution.ID)
+			require.NoError(t, err)
+			require.Equal(t, tt.expectedStatus, saved.Status)
+			require.Equal(t, tt.expectedError, saved.ErrorMessage)
+			require.Equal(t, "resp_existing", saved.ExternalID)
+			require.JSONEq(t, `{"existing":true}`, string(saved.ResponseBody))
+			require.NotEmpty(t, saved.ResponseChunks)
+			require.NotNil(t, saved.MetricsLatencyMs)
+			require.Positive(t, *saved.MetricsLatencyMs)
+			require.NotNil(t, saved.MetricsFirstTokenLatencyMs)
+			require.Positive(t, *saved.MetricsFirstTokenLatencyMs)
+			usageCount, err := client.UsageLog.Query().Count(ctx)
+			require.NoError(t, err)
+			require.Zero(t, usageCount)
+		})
+	}
 }
 
 func TestPersistentOutboundTransformer_TransformRequest_WithPrepopulatedState(t *testing.T) {
@@ -1478,6 +2002,76 @@ func TestPersistentOutboundTransformer_CanRetry_429_WithMultipleModels(t *testin
 	})
 }
 
+func TestPersistentOutboundTransformer_CanRetry_520_WithMultipleModels(t *testing.T) {
+	channel := &biz.Channel{
+		Channel: &ent.Channel{
+			ID:   1,
+			Name: "test-channel",
+		},
+		Outbound: &mockTransformer{},
+	}
+
+	t.Run("520 edge error should switch channel instead of iterating models", func(t *testing.T) {
+		outbound := &PersistentOutboundTransformer{
+			wrapped: &mockTransformer{},
+			state: &PersistenceState{
+				CurrentCandidate: &ChannelModelsCandidate{
+					Channel: channel,
+					Models: []biz.ChannelModelEntry{
+						{RequestModel: "gpt-4", ActualModel: "gpt-4"},
+						{RequestModel: "gpt-3.5-turbo", ActualModel: "gpt-3.5-turbo"},
+					},
+				},
+				CurrentModelIndex: 0,
+			},
+		}
+
+		// 520 with empty body from a Cloudflare-fronted relay
+		httpErr := &httpclient.Error{
+			StatusCode: 520,
+		}
+
+		// Should skip same-channel model iteration so the pipeline switches
+		// to the next candidate instead of grinding aliases on a dead edge.
+		require.False(t, outbound.CanRetry(httpErr))
+	})
+}
+
+func TestPersistentOutboundTransformer_CanRetry_402_WithMultipleModels(t *testing.T) {
+	channel := &biz.Channel{
+		Channel: &ent.Channel{
+			ID:   1,
+			Name: "test-channel",
+		},
+		Outbound: &mockTransformer{},
+	}
+
+	t.Run("402 balance exhausted should switch channel instead of iterating models", func(t *testing.T) {
+		outbound := &PersistentOutboundTransformer{
+			wrapped: &mockTransformer{},
+			state: &PersistenceState{
+				CurrentCandidate: &ChannelModelsCandidate{
+					Channel: channel,
+					Models: []biz.ChannelModelEntry{
+						{RequestModel: "gpt-4", ActualModel: "gpt-4"},
+						{RequestModel: "gpt-3.5-turbo", ActualModel: "gpt-3.5-turbo"},
+					},
+				},
+				CurrentModelIndex: 0,
+			},
+		}
+
+		// An exhausted account cannot serve any alias on this channel.
+		httpErr := &httpclient.Error{
+			StatusCode: http.StatusPaymentRequired,
+		}
+
+		// Should skip same-channel model iteration so the pipeline switches
+		// to the next candidate (a backup channel with a funded account).
+		require.False(t, outbound.CanRetry(httpErr))
+	})
+}
+
 // A transport failure after content was delivered must keep the latency metrics that
 // were already captured and persist a classified error, so operators can tell "stalled
 // before the first byte" from "cut after N tokens" and the status code is not lost.
@@ -1542,4 +2136,82 @@ func TestOutboundPersistentStream_Close_TransportErrorKeepsMetricsAndClassifiesE
 	require.Equal(t, int64(400), *dbExec.MetricsFirstTokenLatencyMs)
 	require.NotNil(t, dbExec.MetricsLatencyMs)
 	require.GreaterOrEqual(t, *dbExec.MetricsLatencyMs, int64(1500))
+}
+
+func TestPersistentOutboundTransformer_RetrySelectionCounts(t *testing.T) {
+	client := enttest.NewEntClient(t, "sqlite3", "file:retry-counts?mode=memory&_fk=0")
+	defer client.Close()
+	ctx := context.Background()
+	service := biz.NewChannelServiceForTest(client)
+	defer service.Stop()
+	first := &ChannelModelsCandidate{
+		Channel: &biz.Channel{Channel: &ent.Channel{ID: 1}, Outbound: &mockTransformer{}},
+		Models:  []biz.ChannelModelEntry{{ActualModel: "model-a"}, {ActualModel: "model-b"}},
+	}
+	second := &ChannelModelsCandidate{
+		Channel: &biz.Channel{Channel: &ent.Channel{ID: 2}, Outbound: &mockTransformer{}},
+		Models:  []biz.ChannelModelEntry{{ActualModel: "model-c"}},
+	}
+	lb := NewLoadBalancer(nil, service)
+	candidates := (&LoadBalancedSelector{}).sortCandidates(ctx, lb,
+		[]*ChannelModelsCandidate{first, second}, &llm.Request{Model: "model"}, 2, 2, true)
+	require.Same(t, first, candidates[0])
+	processor := &PersistentOutboundTransformer{
+		wrapped: first.Channel.Outbound,
+		state: &PersistenceState{
+			ChannelService: service, CurrentCandidate: first, ChannelModelsCandidates: candidates,
+		},
+	}
+	assertCounts := func(firstCount, secondCount int64) {
+		t.Helper()
+		for id, want := range map[int]int64{1: firstCount, 2: secondCount} {
+			metrics, err := service.GetChannelMetrics(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, want, metrics.RequestCount, "channel %d", id)
+		}
+	}
+	assertCounts(1, 0)
+	require.NoError(t, processor.PrepareForRetry(ctx)) // next model, same channel
+	require.Equal(t, 1, processor.state.CurrentModelIndex)
+	assertCounts(2, 0)
+	require.NoError(t, processor.PrepareForRetry(ctx)) // same model, same channel
+	assertCounts(3, 0)
+	require.NoError(t, processor.NextChannel(ctx))
+	assertCounts(3, 1)
+	require.NoError(t, processor.PrepareForRetry(ctx))
+	assertCounts(3, 2)
+	require.Error(t, processor.NextChannel(ctx)) // exhausted candidates are not attempts
+	assertCounts(3, 2)
+}
+
+func TestPersistentStreams_RecordOncePerAdvance(t *testing.T) {
+	// Two actual events with identical content must both survive. Repeated Current
+	// calls must not add records, including when the same pointer is reused.
+	event := &httpclient.StreamEvent{Data: []byte(`{"choices":[{"index":0,"delta":{"content":"x"}}]}`)}
+	state := &PersistenceState{}
+	outbound := &OutboundPersistentStream{
+		ctx: t.Context(), stream: streams.SliceStream([]*httpclient.StreamEvent{event, event}),
+		state: state, terminalTracker: NewStreamTerminalTracker(1),
+	}
+	inbound := &InboundPersistentStream{
+		ctx: t.Context(), stream: outbound,
+		state: state, terminalTracker: NewStreamTerminalTracker(1),
+	}
+	require.Nil(t, inbound.Current())
+	require.Nil(t, outbound.Current())
+	for i := 1; i <= 2; i++ {
+		require.True(t, inbound.Next())
+		// Recording happens on advancement, even before the first Current call.
+		require.Len(t, outbound.responseChunks, i)
+		require.Len(t, inbound.responseChunks, i)
+		for range 3 {
+			require.Same(t, event, inbound.Current())
+			require.Same(t, event, outbound.Current())
+		}
+		require.Len(t, outbound.responseChunks, i)
+		require.Len(t, inbound.responseChunks, i)
+	}
+	require.False(t, inbound.Next())
+	require.Nil(t, inbound.Current())
+	require.Nil(t, outbound.Current())
 }

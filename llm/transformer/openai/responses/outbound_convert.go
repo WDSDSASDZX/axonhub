@@ -148,6 +148,109 @@ func convertInputFromMessages(msgs []llm.Message, transformOptions llm.Transform
 	}
 }
 
+// jsonObjectKeywordPrompt is the minimal reminder prepended to input. It must
+// keep the word "json" in lower case so a case-sensitive upstream check passes.
+const jsonObjectKeywordPrompt = "Respond with a json object."
+
+// ensureJSONObjectKeyword satisfies the Responses API precondition for
+// text.format.type json_object: an input item has to mention "json", while
+// instructions are not inspected. Chat Completions clients often satisfy their
+// own precondition through a system message, which this conversion moves into
+// instructions, so the keyword can disappear from input even though the request
+// is valid as sent. Prepend the keyword instead of duplicating the system prompt.
+func ensureJSONObjectKeyword(input Input, responseFormat *llm.ResponseFormat) Input {
+	if responseFormat == nil || responseFormat.Type != "json_object" || inputMentionsJSON(input) {
+		return input
+	}
+
+	if input.Text != nil {
+		text := jsonObjectKeywordPrompt
+		if *input.Text != "" {
+			text += "\n\n" + *input.Text
+		}
+
+		return Input{Text: &text}
+	}
+
+	// The reminder must be the first input item on every turn: WebSocket
+	// connection reuse matches the previous turn's input as a prefix of the
+	// new one, and a trailing reminder breaks that prefix after the first
+	// turn. It is carried in Input.Reminder and prepended by
+	// marshalRequestPayload AFTER the raw-only items are merged back in,
+	// because a raw item's OriginalIndex addresses the input as it was
+	// received, before this reminder existed.
+	return Input{
+		Items: input.Items,
+		Reminder: &Item{
+			Type: "message",
+			Role: "developer",
+			Content: &Input{Items: []Item{{
+				Type: "input_text",
+				Text: lo.ToPtr(jsonObjectKeywordPrompt),
+			}}},
+		},
+	}
+}
+
+func inputMentionsJSON(input Input) bool {
+	if input.Text != nil && containsJSONKeyword(*input.Text) {
+		return true
+	}
+
+	for _, item := range input.Items {
+		// Only message text counts. The upstream check reads input messages, so
+		// treating tool arguments or outputs as sufficient could leave the
+		// request failing; adding a reminder they would have suppressed is
+		// harmless by comparison.
+		if item.Type != "message" && item.Role == "" {
+			continue
+		}
+
+		// Assistant items are the previous turn's response, not client input.
+		// They can mention "json" (for example explanatory prose alongside
+		// JSON output), and letting them suppress the reminder would flip the
+		// decision between turns, breaking the input prefix stability the
+		// pooled WebSocket executor relies on for connection reuse.
+		if item.Role == "assistant" {
+			continue
+		}
+
+		if item.Content != nil && messageContentMentionsJSON(*item.Content) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func messageContentMentionsJSON(content Input) bool {
+	if content.Text != nil && containsJSONKeyword(*content.Text) {
+		return true
+	}
+
+	for _, part := range content.Items {
+		if part.Text != nil && containsJSONKeyword(*part.Text) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// containsJSONKeyword reports whether s mentions "json" in any letter case.
+// It scans instead of lowercasing so large prompts are not copied.
+func containsJSONKeyword(s string) bool {
+	const keyword = "json"
+
+	for i := 0; i+len(keyword) <= len(s); i++ {
+		if strings.EqualFold(s[i:i+len(keyword)], keyword) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // convertUserMessage converts a user message to Responses API Item format.
 func convertUserMessage(msg llm.Message) Item {
 	var contentItems []Item
@@ -258,8 +361,39 @@ func convertAssistantMessage(msg llm.Message) []Item {
 		})
 	}
 
-	// Handle tool calls
+	// Native Anthropic searches are already executed. Preserve their history
+	// as assistant text instead of replaying them as pending client functions.
+	var searchHistory strings.Builder
+	searchResults := make(map[string]bool)
 	for _, tc := range msg.ToolCalls {
+		if tc.Function.Name != "web_search" || tc.TransformerMetadata["anthropic_type"] != "server_tool_use" {
+			continue
+		}
+		searchHistory.WriteString("Web search " + tc.ID + ": " + tc.Function.Arguments + "\n")
+		for _, result := range msg.InlineToolResults {
+			if result.ToolCallID == tc.ID && result.TransformerMetadata["anthropic_type"] == "web_search_tool_result" {
+				searchHistory.WriteString("Web search result " + result.ToolCallID + ": " + result.Output + "\n")
+				searchResults[result.ToolCallID] = true
+			}
+		}
+	}
+	for _, result := range msg.InlineToolResults {
+		if result.TransformerMetadata["anthropic_type"] == "web_search_tool_result" && !searchResults[result.ToolCallID] {
+			searchHistory.WriteString("Web search result " + result.ToolCallID + ": " + result.Output + "\n")
+		}
+	}
+	if searchHistory.Len() > 0 {
+		items = append(items, Item{
+			Type: "message", Role: "assistant", Status: lo.ToPtr("completed"),
+			Content: &Input{Items: []Item{{Type: "output_text", Text: lo.ToPtr(searchHistory.String())}}},
+		})
+	}
+
+	// Handle client tool calls separately, including functions named web_search.
+	for _, tc := range msg.ToolCalls {
+		if tc.Function.Name == "web_search" && tc.TransformerMetadata["anthropic_type"] == "server_tool_use" {
+			continue
+		}
 		if tc.ResponseCustomToolCall != nil {
 			toolCallItems = append(toolCallItems, Item{
 				Type:   "custom_tool_call",
@@ -271,7 +405,7 @@ func convertAssistantMessage(msg llm.Message) []Item {
 			toolCallItems = append(toolCallItems, Item{
 				Type:      "function_call",
 				CallID:    tc.ID,
-				Name:      tc.Function.Name,
+				Name:      localFunctionName(tc.Function.Namespace, tc.Function.Name),
 				Namespace: tc.Function.Namespace,
 				Arguments: tc.Function.Arguments,
 			})
@@ -372,8 +506,10 @@ func convertToolMessageWithType(msg llm.Message, itemType string) Item {
 	}
 
 	return Item{
+		ID:     msg.ID,
 		Type:   itemType,
 		CallID: lo.FromPtr(msg.ToolCallID),
+		Name:   lo.FromPtr(msg.ToolCallName),
 		Output: &output,
 	}
 }
@@ -456,7 +592,7 @@ func convertCustomToTool(src llm.Tool) Tool {
 func convertFunctionToTool(src llm.Tool) Tool {
 	tool := Tool{
 		Type:        "function",
-		Name:        src.Function.Name,
+		Name:        localFunctionName(src.Function.Namespace, src.Function.Name),
 		Description: src.Function.Description,
 		Strict:      src.Function.Strict,
 	}
@@ -520,7 +656,7 @@ func convertFunctionToTool(src llm.Tool) Tool {
 }
 
 // convertToolChoice converts llm.ToolChoice to Responses API ToolChoice.
-func convertToolChoice(src *llm.ToolChoice) *ToolChoice {
+func convertToolChoice(src *llm.ToolChoice, tools []llm.Tool) *ToolChoice {
 	if src == nil {
 		return nil
 	}
@@ -530,12 +666,32 @@ func convertToolChoice(src *llm.ToolChoice) *ToolChoice {
 	if src.ToolChoice != nil {
 		// String mode like "none", "auto", "required"
 		result.Mode = src.ToolChoice
-	} else if src.NamedToolChoice != nil {
+	}
+	if src.NamedToolChoice != nil {
+		// Anthropic names both native tools and functions in tool_choice.
+		// Resolve the declaration before emitting a Responses function choice.
+		if src.NamedToolChoice.Type == "function" && src.NamedToolChoice.Function.Name == "web_search" {
+			for _, tool := range tools {
+				if tool.Type == llm.ToolTypeFunction && tool.Function.Name == "web_search" {
+					return &ToolChoice{Type: lo.ToPtr("function"), Name: lo.ToPtr("web_search")}
+				}
+			}
+			for _, tool := range tools {
+				if tool.Type == llm.ToolTypeWebSearch {
+					return &ToolChoice{Type: lo.ToPtr(llm.ToolTypeWebSearch)}
+				}
+			}
+		}
 		// Specific tool choice
 		result.Type = &src.NamedToolChoice.Type
 		if src.NamedToolChoice.Function.Name != "" {
-			result.Name = &src.NamedToolChoice.Function.Name
+			name := src.NamedToolChoice.Function.Name
+			result.Name = &name
 		}
+	}
+
+	for _, opt := range src.Tools {
+		result.Tools = append(result.Tools, ToolOption{Type: opt.Type, Name: opt.Name})
 	}
 
 	return result
@@ -638,32 +794,77 @@ func appendOutputText(textContent *strings.Builder, visibleTextRuneCount *int64,
 	return annotations
 }
 
-func appendResponseWebSearchCallMetadata(transformerMetadata map[string]any, outputItem Item) {
-	if transformerMetadata == nil || outputItem.Action == nil || outputItem.Action.WebSearch == nil {
+func appendResponseWebSearchCallMetadata(metadata map[string]any, item Item) {
+	if metadata == nil || item.ID == "" {
 		return
 	}
+	call := Item{ID: item.ID, Type: item.Type, Status: item.Status}
+	// Keep metadata snapshots immutable and update by ID: added, done and the
+	// terminal response can all describe the same server-side invocation.
+	previous, _ := metadata[responsesWebSearchCallsTransformerMetadataKey].([]Item)
+	calls := append([]Item(nil), previous...)
+	for i, existing := range calls {
+		if existing.ID != call.ID {
+			continue
+		}
+		call.Action = mergeWebSearchAction(existing.Action, item.Action)
+		if call.Status == nil || (existing.Status != nil && (*existing.Status == "completed" || *existing.Status == "failed")) {
+			call.Status = existing.Status
+		}
+		calls[i] = call
+		metadata[responsesWebSearchCallsTransformerMetadataKey] = calls
+		return
+	}
+	call.Action = mergeWebSearchAction(nil, item.Action)
+	metadata[responsesWebSearchCallsTransformerMetadataKey] = append(calls, call)
+}
 
-	src := outputItem.Action.WebSearch
-	action := &WebSearchAction{
-		Type:  src.Type,
-		Query: src.Query,
+func mergeWebSearchAction(previous, incoming *ItemAction) *ItemAction {
+	var actionCopy *ItemAction
+	if incoming != nil && incoming.WebSearch != nil {
+		action := *incoming.WebSearch
+		action.Queries = append([]string(nil), action.Queries...)
+		action.Sources = append([]WebSearchSource(nil), action.Sources...)
+		actionCopy = NewWebSearchAction(&action)
 	}
-	if len(src.Queries) > 0 {
-		action.Queries = append([]string(nil), src.Queries...)
-	}
-	if len(src.Sources) > 0 {
-		action.Sources = append([]WebSearchSource(nil), src.Sources...)
+	if actionCopy == nil {
+		actionCopy = previous
+	} else if previous != nil && previous.WebSearch != nil {
+		earlier := previous.WebSearch
+		action := actionCopy.WebSearch
+		if action.Type == "" {
+			action.Type = earlier.Type
+		}
+		if action.Query == "" {
+			action.Query = earlier.Query
+		}
+		if len(action.Queries) == 0 {
+			action.Queries = append([]string(nil), earlier.Queries...)
+		}
+		sources := append([]WebSearchSource(nil), earlier.Sources...)
+		for _, source := range action.Sources {
+			index := -1
+			for j, old := range sources {
+				if old.URL == source.URL {
+					index = j
+					break
+				}
+			}
+			if index < 0 {
+				sources = append(sources, source)
+			} else {
+				if source.Title != "" {
+					sources[index].Title = source.Title
+				}
+				if source.Type != "" {
+					sources[index].Type = source.Type
+				}
+			}
+		}
+		action.Sources = sources
 	}
 
-	call := Item{
-		ID:     outputItem.ID,
-		Type:   outputItem.Type,
-		Status: outputItem.Status,
-		Action: NewWebSearchAction(action),
-	}
-
-	existing, _ := transformerMetadata[responsesWebSearchCallsTransformerMetadataKey].([]Item)
-	transformerMetadata[responsesWebSearchCallsTransformerMetadataKey] = append(existing, call)
+	return actionCopy
 }
 
 // convertOutputToMessage converts Responses API output items into an llm.Message.
@@ -716,7 +917,7 @@ func convertOutputToMessage(output []Item, transformerMetadata map[string]any) l
 				ID:   outputItem.CallID,
 				Type: "function",
 				Function: llm.FunctionCall{
-					Name:      outputItem.Name,
+					Name:      flatFunctionName(outputItem.Namespace, outputItem.Name),
 					Namespace: outputItem.Namespace,
 					Arguments: outputItem.Arguments,
 				},
@@ -741,6 +942,28 @@ func convertOutputToMessage(output []Item, transformerMetadata map[string]any) l
 			for _, summary := range outputItem.Summary {
 				reasoningContent.WriteString(summary.Text)
 				itemReasoning.WriteString(summary.Text)
+			}
+			if itemReasoning.Len() == 0 && outputItem.Content != nil {
+				if outputItem.Content.Text != nil {
+					reasoningContent.WriteString(*outputItem.Content.Text)
+					itemReasoning.WriteString(*outputItem.Content.Text)
+				}
+				for _, part := range outputItem.Content.Items {
+					if part.Text != nil && (part.Type == "" || part.Type == "reasoning_text" || part.Type == "summary_text" || part.Type == "text") {
+						reasoningContent.WriteString(*part.Text)
+						itemReasoning.WriteString(*part.Text)
+					}
+				}
+			}
+			if itemReasoning.Len() == 0 && outputItem.ReasoningContent != nil {
+				if outputItem.ReasoningContent.Text != nil {
+					reasoningContent.WriteString(*outputItem.ReasoningContent.Text)
+					itemReasoning.WriteString(*outputItem.ReasoningContent.Text)
+				}
+				for _, part := range outputItem.ReasoningContent.Items {
+					reasoningContent.WriteString(part.Text)
+					itemReasoning.WriteString(part.Text)
+				}
 			}
 
 			itemSignature := ""

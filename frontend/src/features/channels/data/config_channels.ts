@@ -1,8 +1,18 @@
+// 职责: 定义各渠道类型的默认 Base URL、模型、协议和图标。
+// 关联文件:
+//   frontend/src/features/channels/data/schema.ts
+//   frontend/src/features/channels/data/config_providers.ts
+//   frontend/src/locales/en/channels.json
+//   frontend/src/locales/zh-CN/channels.json
+// 遵循的 Rules:
+//   .agents/rules/frontend-general.md
+//   .agents/rules/frontend-i18n.md
 import type { ComponentType } from 'react';
 import {
   OpenAI,
   Anthropic,
   Cline,
+  Mistral,
   Google,
   DeepSeek,
   Doubao,
@@ -33,20 +43,25 @@ import {
   AiHubMix,
   OpenCode,
   Groq,
+  Cloudflare,
 } from '@lobehub/icons';
 import { AtlasCloudIcon } from '../components/atlas-cloud-icon';
 import { CommandCodeIcon } from '../components/commandcode-icon';
 import { EvolinkIcon } from '../components/evolink-icon';
 import { FennoIcon } from '../components/fenno-icon';
+import { TypeSafeIcon } from '../components/typesafe-icon';
 import { NanoGPTIcon } from '../components/nanogpt-icon';
 import { BURNCLOUD_DEFAULT_MODELS } from './burncloud-models';
 import { ApiFormat, ChannelType } from './schema';
+import { isSuggestedModel } from '../../models/data/model-suggestions';
 
 export const OPENAI_CHAT_COMPLETIONS: ApiFormat = 'openai/chat_completions';
 export const OPENAI_RESPONSES: ApiFormat = 'openai/responses';
 export const ANTHROPIC_MESSAGES: ApiFormat = 'anthropic/messages';
 export const GEMINI_CONTENTS: ApiFormat = 'gemini/contents';
+export const GEMINI_INTERACTIONS: ApiFormat = 'gemini/interactions';
 export const GEMINI_EMBEDDINGS: ApiFormat = 'gemini/embeddings';
+export const TYPESAFE_SYSTEMONE: ApiFormat = 'typesafe/systemone';
 
 /**
  * Channel configuration interface
@@ -78,7 +93,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   openai: {
     channelType: 'openai',
     baseURL: 'https://api.openai.com/v1',
-    defaultModels: ['gpt-4o', 'gpt-4o-mini', 'gpt-5', 'gpt-5.1'],
+    defaultModels: ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
     apiFormat: OPENAI_CHAT_COMPLETIONS,
     color: 'bg-white-100 text-white-800 border-white-200',
     icon: OpenAI,
@@ -118,7 +133,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   openai_responses: {
     channelType: 'openai_responses',
     baseURL: 'https://api.openai.com/v1',
-    defaultModels: ['gpt-4o', 'gpt-4o-mini', 'gpt-5', 'gpt-5.1'],
+    defaultModels: ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
     apiFormat: OPENAI_RESPONSES,
     color: 'bg-green-100 text-green-800 border-green-200',
     icon: OpenAI,
@@ -126,7 +141,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   codex: {
     channelType: 'codex',
     baseURL: 'https://chatgpt.com/backend-api/codex#',
-    defaultModels: ['gpt-5.2', 'gpt-5.2-codex', 'gpt-6-astra'],
+    defaultModels: ['gpt-6.1-sol', 'gpt-6-luna', 'gpt-6-astra'],
     apiFormat: OPENAI_RESPONSES,
     color: 'bg-[#32746D] text-white border-[#32746D]',
     icon: OpenAI,
@@ -134,17 +149,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   antigravity: {
     channelType: 'antigravity',
     baseURL: 'https://daily-cloudcode-pa.sandbox.googleapis.com',
-    defaultModels: [
-      'gemini-3-pro',
-      'gemini-3-flash',
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
-      'claude-sonnet-4-5',
-      'claude-sonnet-4-5-thinking',
-      'claude-opus-4-5-thinking',
-      'gemini-3-pro-image',
-      'gpt-oss-120b-medium',
-    ],
+    defaultModels: [], // Available models are discovered using the account's OAuth credentials.
     apiFormat: GEMINI_CONTENTS,
     color: 'bg-green-100 text-green-800 border-green-200',
     icon: Google,
@@ -176,7 +181,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   anthropic: {
     channelType: 'anthropic',
     baseURL: 'https://api.anthropic.com',
-    defaultModels: ['claude-opus-4-5', 'claude-sonnet-4-5'],
+    defaultModels: ['claude-opus-5-5', 'claude-sonnet-5-5'],
     apiFormat: ANTHROPIC_MESSAGES,
     color: 'bg-gray-100 text-gray-800 border-gray-200',
     icon: Anthropic,
@@ -184,7 +189,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   gemini_openai: {
     channelType: 'gemini_openai',
     baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    defaultModels: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+    defaultModels: ['gemini-3.1-pro-preview', 'gemini-3.8-flash'],
     apiFormat: OPENAI_CHAT_COMPLETIONS,
     color: 'bg-green-100 text-green-800 border-green-200',
     icon: Google,
@@ -192,7 +197,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   gemini: {
     channelType: 'gemini',
     baseURL: 'https://generativelanguage.googleapis.com/v1beta',
-    defaultModels: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+    defaultModels: ['gemini-3.1-pro-preview', 'gemini-3.8-flash'],
     apiFormat: GEMINI_CONTENTS,
     color: 'bg-green-100 text-green-800 border-green-200',
     icon: Google,
@@ -200,7 +205,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   gemini_vertex: {
     channelType: 'gemini_vertex',
     baseURL: 'https://aiplatform.googleapis.com/v1',
-    defaultModels: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+    defaultModels: ['gemini-3.1-pro-preview', 'gemini-3.8-flash'],
     apiFormat: GEMINI_CONTENTS,
     color: 'bg-green-100 text-green-800 border-green-200',
     icon: Google,
@@ -208,7 +213,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   minimax: {
     channelType: 'minimax',
     baseURL: 'https://api.minimaxi.com/v1',
-    defaultModels: ['MiniMax-M3', 'MiniMax-M2.7', 'MiniMax-M2.7-highspeed'],
+    defaultModels: ['MiniMax-M3.1-Flash', 'MiniMax-M3'],
     apiFormat: OPENAI_CHAT_COMPLETIONS,
     color: 'bg-red-100 text-red-800 border-red-200',
     icon: Minimax,
@@ -216,7 +221,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   minimax_anthropic: {
     channelType: 'minimax_anthropic',
     baseURL: 'https://api.minimaxi.com/anthropic',
-    defaultModels: ['MiniMax-M3', 'MiniMax-M2.7', 'MiniMax-M2.7-highspeed'],
+    defaultModels: ['MiniMax-M3.1-Flash', 'MiniMax-M3'],
     apiFormat: ANTHROPIC_MESSAGES,
     color: 'bg-red-100 text-red-800 border-red-200',
     icon: Minimax,
@@ -304,15 +309,14 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
     baseURL: 'https://openrouter.ai/api/v1',
     defaultModels: [
       // Moonshot
-      'moonshotai/kimi-k2:free',
       'moonshotai/kimi-k2-0905',
 
       // Zai
       'z-ai/glm-4.7',
 
       // Anthropic
-      'anthropic/claude-opus-4',
-      'anthropic/claude-sonnet-4',
+      'anthropic/claude-opus-5.5',
+      'anthropic/claude-sonnet-5.5',
     ],
     apiFormat: OPENAI_CHAT_COMPLETIONS,
     color: 'bg-gray-100 text-gray-800 border-gray-200',
@@ -503,17 +507,16 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
     channelType: 'aihubmix',
     baseURL: 'https://aihubmix.com/v1',
     defaultModels: [
-      'DeepSeek-V3.2-Exp',
-      'DeepSeek-V3.2-Exp-Think',
+      'deepseek-v3.2',
       // Google
-      'gemini-3-flash',
-      'gemini-3-pro',
+      'gemini-3.8-flash',
+      'gemini-3.1-pro-preview',
       // Anthropic
-      'claude-sonnet-4-5',
+      'claude-sonnet-5-5',
       // OpenAI
-      'gpt-4o',
+      'gpt-5.6-sol',
       // Moonshot
-      'Kimi-K2-0905',
+      'kimi-k2.6',
       // Zai/GLM
       'glm-4.7',
     ],
@@ -524,7 +527,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   aihubmix_anthropic: {
     channelType: 'aihubmix_anthropic',
     baseURL: 'https://aihubmix.com',
-    defaultModels: ['DeepSeek-V3.2-Exp', 'claude-sonnet-4-5', 'gpt-4o', 'gemini-3-pro'],
+    defaultModels: ['deepseek-v3.2', 'claude-sonnet-5-5', 'gpt-5.6-sol', 'gemini-3.1-pro-preview'],
     apiFormat: ANTHROPIC_MESSAGES,
     color: 'bg-blue-100 text-blue-800 border-blue-200',
     icon: AiHubMix,
@@ -571,6 +574,62 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
     color: 'bg-blue-100 text-blue-800 border-blue-200',
     icon: Bailian,
   },
+  bailian_responses: {
+    channelType: 'bailian_responses',
+    baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    // Models with full OpenAI Responses API compatibility (built-in tools / agent capabilities), in the order
+    // listed by https://help.aliyun.com/zh/model-studio/compatibility-with-openai-responses-api.
+    // Other Bailian text-generation models only get basic compatibility (agent capabilities are limited),
+    // so they are not preselected here and can be added manually.
+    defaultModels: [
+      // Qwen
+      'qwen3.8-max',
+      'qwen3.8-max-0902',
+      'qwen3.8-flash',
+      'qwen3.8-2.4t-a95b',
+      'qwen3.8-27b',
+      'qwen3.8-omni-flash',
+      'qwen3.7-max',
+      'qwen3.7-max-2026-05-20',
+      'qwen3.7-max-2026-06-08',
+      'qwen3.7-max-2026-05-17',
+      'qwen3.7-max-preview',
+      'qwen3-max',
+      'qwen3-max-2026-01-23',
+      'qwen3.7-plus',
+      'qwen3.7-plus-2026-05-26',
+      'qwen3.6-plus',
+      'qwen3.6-plus-2026-04-02',
+      'qwen3.5-plus',
+      'qwen3.5-plus-2026-04-20',
+      'qwen3.5-plus-2026-02-15',
+      'qwen3.7-flash',
+      'qwen3.7-flash-2026-07-15',
+      'qwen3.6-flash',
+      'qwen3.6-flash-2026-04-16',
+      'qwen3.5-flash',
+      'qwen3.5-flash-2026-02-23',
+      'qwen3.6-35b-a3b',
+      'qwen3.5-397b-a17b',
+      'qwen3.5-122b-a10b',
+      'qwen3.5-27b',
+      'qwen3.5-35b-a3b',
+      // DeepSeek
+      'deepseek-v4.1-flash',
+      'deepseek-v4-pro',
+      'deepseek-v4-pro-0813',
+      'deepseek-v4-flash',
+      'deepseek-v4-flash-0731',
+      // GLM
+      'glm-5.3',
+      'glm-5.2',
+      // Kimi
+      'kimi-k3',
+    ],
+    apiFormat: OPENAI_RESPONSES,
+    color: 'bg-blue-100 text-blue-800 border-blue-200',
+    icon: Bailian,
+  },
   bailian_anthropic: {
     channelType: 'bailian_anthropic',
     baseURL: 'https://dashscope.aliyuncs.com/apps/anthropic',
@@ -609,11 +668,9 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
     channelType: 'anthropic_aws',
     baseURL: 'https://bedrock-runtime.us-east-1.amazonaws.com',
     defaultModels: [
-      'anthropic.claude-opus-4-1-20250805-v1:0',
-      'anthropic.claude-opus-4-20250514-v1:0',
-      'anthropic.claude-sonnet-4-20250514-v1:0',
-      'anthropic.claude-3-7-sonnet-20250219-v1:0',
-      'anthropic.claude-3-5-haiku-20241022-v1:0',
+      'anthropic.claude-opus-5-5',
+      'anthropic.claude-sonnet-5-5',
+      'anthropic.claude-haiku-5-5',
     ],
     apiFormat: ANTHROPIC_MESSAGES,
     color: 'bg-orange-100 text-orange-800 border-orange-200',
@@ -623,11 +680,9 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
     channelType: 'anthropic_gcp',
     baseURL: 'https://us-east5-aiplatform.googleapis.com',
     defaultModels: [
-      'claude-opus-4-1@20250805',
-      'claude-opus-4@20250514',
-      'claude-sonnet-4@20250514',
-      'claude-3-7-sonnet@20250219',
-      'claude-3-5-haiku@20241022',
+      'claude-opus-5-5',
+      'claude-sonnet-5-5',
+      'claude-haiku-5-5',
     ],
     apiFormat: ANTHROPIC_MESSAGES,
     color: 'bg-orange-100 text-orange-800 border-orange-200',
@@ -640,6 +695,29 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
     apiFormat: OPENAI_CHAT_COMPLETIONS,
     color: 'bg-purple-100 text-purple-800 border-purple-200',
     icon: Jina,
+  },
+  typesafe: {
+    channelType: 'typesafe',
+    baseURL: 'https://api.typesafe.ai/v1',
+    defaultModels: ['jev-latest', 'jev-preview', 'jev-1.13.0'],
+    apiFormat: TYPESAFE_SYSTEMONE,
+    color: 'bg-blue-100 text-blue-800 border-blue-200',
+    icon: TypeSafeIcon,
+  },
+  cloudflare: {
+    channelType: 'cloudflare',
+    baseURL: 'https://api.cloudflare.com/client/v4/accounts/<account_id>/ai',
+    // Only models the default endpoints (chat completions + embeddings) can
+    // serve: decision models need the System One endpoint and a model protocol
+    // pin, so they are added by hand instead of being preset here.
+    defaultModels: [
+      '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+      '@cf/meta/llama-3.1-8b-instruct',
+      '@cf/baai/bge-m3',
+    ],
+    apiFormat: OPENAI_CHAT_COMPLETIONS,
+    color: 'bg-orange-100 text-orange-800 border-orange-200',
+    icon: Cloudflare,
   },
   github: {
     channelType: 'github',
@@ -672,7 +750,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   claudecode: {
     channelType: 'claudecode',
     baseURL: 'https://api.anthropic.com/v1',
-    defaultModels: ['claude-haiku-4-5', 'claude-sonnet-4-5', 'claude-opus-4-5'],
+    defaultModels: ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'],
     apiFormat: ANTHROPIC_MESSAGES,
     color: 'bg-orange-100 text-orange-800 border-orange-200',
     icon: Claude,
@@ -791,6 +869,22 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
     color: 'bg-purple-100 text-purple-800 border-purple-200',
     icon: Cline,
   },
+  mistral_vibe: {
+    channelType: 'mistral_vibe',
+    baseURL: 'https://api.mistral.ai/v1',
+    defaultModels: ['mistral-large-4-0', 'mistral-vibe-cli-latest'],
+    apiFormat: OPENAI_CHAT_COMPLETIONS,
+    color: 'bg-orange-100 text-orange-800 border-orange-200',
+    icon: Mistral,
+  },
+  mistral_studio: {
+    channelType: 'mistral_studio',
+    baseURL: 'https://api.mistral.ai/v1',
+    defaultModels: ['mistral-small-latest', 'mistral-large-latest'],
+    apiFormat: OPENAI_CHAT_COMPLETIONS,
+    color: 'bg-orange-100 text-orange-800 border-orange-200',
+    icon: Mistral,
+  },
   groq: {
     channelType: 'groq',
     baseURL: 'https://api.groq.com/openai/v1',
@@ -807,7 +901,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   zenmux: {
     channelType: 'zenmux',
     baseURL: 'https://zenmux.ai/api/v1',
-    defaultModels: ['openai/gpt-5', 'anthropic/claude-sonnet-4.5'],
+    defaultModels: ['openai/gpt-5.6-sol', 'anthropic/claude-sonnet-5.5'],
     apiFormat: OPENAI_CHAT_COMPLETIONS,
     color: 'bg-gray-100 text-gray-800 border-gray-200',
     icon: ZenMux,
@@ -815,7 +909,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   zenmux_responses: {
     channelType: 'zenmux_responses',
     baseURL: 'https://zenmux.ai/api/v1',
-    defaultModels: ['openai/gpt-5'],
+    defaultModels: ['openai/gpt-5.6-sol'],
     apiFormat: OPENAI_RESPONSES,
     color: 'bg-gray-100 text-gray-800 border-gray-200',
     icon: ZenMux,
@@ -823,7 +917,7 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   zenmux_anthropic: {
     channelType: 'zenmux_anthropic',
     baseURL: 'https://zenmux.ai/api/anthropic',
-    defaultModels: ['anthropic/claude-sonnet-4.5'],
+    defaultModels: ['anthropic/claude-sonnet-5.5'],
     apiFormat: ANTHROPIC_MESSAGES,
     color: 'bg-gray-100 text-gray-800 border-gray-200',
     icon: ZenMux,
@@ -831,10 +925,18 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
   zenmux_gemini: {
     channelType: 'zenmux_gemini',
     baseURL: 'https://zenmux.ai/api/vertex-ai',
-    defaultModels: ['google/gemini-2.5-pro'],
+    defaultModels: ['google/gemini-3.1-pro-preview'],
     apiFormat: GEMINI_CONTENTS,
     color: 'bg-gray-100 text-gray-800 border-gray-200',
-    icon: OpenRouter,
+    icon: ZenMux,
+  },
+  zenmux_video: {
+    channelType: 'zenmux_video',
+    baseURL: 'https://zenmux.ai/api/v1',
+    defaultModels: [],
+    apiFormat: 'zenmux/video',
+    color: 'bg-gray-100 text-gray-800 border-gray-200',
+    icon: ZenMux,
   },
   commandcode: {
     channelType: 'commandcode',
@@ -865,7 +967,7 @@ export const getDefaultBaseURL = (channelType: ChannelType): string => {
  * Get default models for a channel type
  */
 export const getDefaultModels = (channelType: ChannelType): string[] => {
-  return CHANNEL_CONFIGS[channelType]?.defaultModels || [];
+  return (CHANNEL_CONFIGS[channelType]?.defaultModels || []).filter(isSuggestedModel);
 };
 
 /**
@@ -877,6 +979,8 @@ export type Provider =
   | 'qiniu'
   | 'fenno'
   | 'cline'
+  | 'mistral_vibe'
+  | 'mistral_studio'
   | 'anthropic'
   | 'claudecode'
   | 'deepseek'
@@ -901,6 +1005,8 @@ export type Provider =
   | 'modelscope'
   | 'bailian'
   | 'jina'
+  | 'typesafe'
+  | 'cloudflare'
   | 'github'
   | 'github_copilot'
   | 'cerebras'
@@ -926,6 +1032,8 @@ export const CHANNEL_TYPE_TO_PROVIDER: Record<ChannelType, Provider> = {
   qiniu_anthropic: 'qiniu',
   fenno: 'fenno',
   cline: 'cline',
+  mistral_vibe: 'mistral_vibe',
+  mistral_studio: 'mistral_studio',
   openai_fake: 'openai',
   anthropic: 'anthropic',
   anthropic_aws: 'anthropic',
@@ -965,9 +1073,12 @@ export const CHANNEL_TYPE_TO_PROVIDER: Record<ChannelType, Provider> = {
   burncloud: 'burncloud',
   modelscope: 'modelscope',
   bailian: 'bailian',
+  bailian_responses: 'bailian',
   bailian_anthropic: 'bailian',
   moonshot_coding: 'moonshot',
   jina: 'jina',
+  typesafe: 'typesafe',
+  cloudflare: 'cloudflare',
   github: 'github',
   github_copilot: 'github_copilot',
   codex: 'codex',
@@ -988,6 +1099,7 @@ export const CHANNEL_TYPE_TO_PROVIDER: Record<ChannelType, Provider> = {
   zenmux_responses: 'zenmux',
   zenmux_anthropic: 'zenmux',
   zenmux_gemini: 'zenmux',
+  zenmux_video: 'zenmux',
   commandcode: 'commandcode',
   commandcode_anthropic: 'commandcode',
 };

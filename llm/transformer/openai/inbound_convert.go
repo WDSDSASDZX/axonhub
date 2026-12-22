@@ -1,6 +1,8 @@
 package openai
 
 import (
+	"strings"
+
 	"github.com/samber/lo"
 
 	"github.com/looplj/axonhub/llm"
@@ -93,19 +95,7 @@ func (r *Request) ToLLMRequest() *llm.Request {
 	})
 
 	// Convert ToolChoice
-	if r.ToolChoice != nil {
-		req.ToolChoice = &llm.ToolChoice{
-			ToolChoice: r.ToolChoice.ToolChoice,
-		}
-		if r.ToolChoice.NamedToolChoice != nil {
-			req.ToolChoice.NamedToolChoice = &llm.NamedToolChoice{
-				Type: r.ToolChoice.NamedToolChoice.Type,
-				Function: llm.ToolFunction{
-					Name: r.ToolChoice.NamedToolChoice.Function.Name,
-				},
-			}
-		}
-	}
+	req.ToolChoice = r.ToolChoice.ToLLMToolChoice()
 
 	// Convert ResponseFormat
 	if r.ResponseFormat != nil {
@@ -123,15 +113,47 @@ func (r *Request) ToLLMRequest() *llm.Request {
 	return req
 }
 
+// ToLLMToolChoice converts OpenAI ToolChoice to unified llm.ToolChoice.
+func (t *ToolChoice) ToLLMToolChoice() *llm.ToolChoice {
+	if t == nil {
+		return nil
+	}
+
+	choice := &llm.ToolChoice{
+		ToolChoice: t.ToolChoice,
+	}
+
+	if t.NamedToolChoice != nil {
+		choice.NamedToolChoice = &llm.NamedToolChoice{
+			Type: t.NamedToolChoice.Type,
+			Function: llm.ToolFunction{
+				Name: t.NamedToolChoice.Function.Name,
+			},
+		}
+	}
+
+	// An allowed_tools choice carries its mode in llm.ToolChoice.ToolChoice and
+	// its tool subset in llm.ToolChoice.Tools, matching the Responses convention.
+	if t.AllowedTools != nil {
+		choice.ToolChoice = t.AllowedTools.Mode
+		choice.Tools = lo.Map(t.AllowedTools.Tools, func(tool NamedToolChoice, _ int) llm.ToolOption {
+			return llm.ToolOption{Type: tool.Type, Name: tool.Function.Name}
+		})
+	}
+
+	return choice
+}
+
 // ToLLMMessage converts OpenAI Message to unified llm.Message.
 func (m Message) ToLLMMessage() llm.Message {
 	msg := llm.Message{
-		Role:             m.Role,
-		Name:             m.Name,
-		Refusal:          m.Refusal,
-		ToolCallID:       m.ToolCallID,
-		ReasoningContent: m.ReasoningContent,
-		Reasoning:        m.Reasoning,
+		Role:               m.Role,
+		Name:               m.Name,
+		Refusal:            m.Refusal,
+		ToolCallID:         m.ToolCallID,
+		ReasoningContent:   m.ReasoningContent,
+		Reasoning:          m.Reasoning,
+		ReasoningSignature: m.ReasoningOpaque,
 	}
 
 	if m.Audio != nil {
@@ -141,6 +163,11 @@ func (m Message) ToLLMMessage() llm.Message {
 			ExpiresAt:  m.Audio.ExpiresAt,
 			Transcript: m.Audio.Transcript,
 		}
+	}
+
+	// Normalize reasoning_text (GitHub Copilot) when no other reasoning field is present.
+	if msg.ReasoningContent == nil && msg.Reasoning == nil && m.ReasoningText != nil {
+		msg.ReasoningContent = m.ReasoningText
 	}
 
 	// Sync reasoning fields: if one field has value and the other is nil, copy the value
@@ -166,7 +193,7 @@ func (m Message) ToLLMMessage() llm.Message {
 			return ok && raw != ""
 		})
 
-		if raw, ok := firstThoughtSignature.TransformerMetadata[TransformerMetadataKeyGoogleThoughtSignature].(string); ok {
+		if raw, ok := firstThoughtSignature.TransformerMetadata[TransformerMetadataKeyGoogleThoughtSignature].(string); ok && strings.TrimSpace(lo.FromPtr(msg.ReasoningSignature)) == "" {
 			msg.ReasoningSignature = lo.ToPtr(raw)
 		}
 	}

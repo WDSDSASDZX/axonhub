@@ -1,8 +1,18 @@
+// 职责: 按供应商分组渠道类型，并提供供应商图标与配色。
+// 关联文件:
+//   frontend/src/features/channels/data/config_channels.ts
+//   frontend/src/features/channels/data/schema.ts
+//   frontend/src/locales/en/channels.json
+//   frontend/src/locales/zh-CN/channels.json
+// 遵循的 Rules:
+//   .agents/rules/frontend-general.md
+//   .agents/rules/frontend-i18n.md
 import type { ComponentType } from 'react';
 import {
   OpenAI,
   Anthropic,
   Cline,
+  Mistral,
   Google,
   DeepSeek,
   Doubao,
@@ -33,11 +43,13 @@ import {
   Ollama,
   OpenCode,
   Groq,
+  Cloudflare,
 } from '@lobehub/icons';
 import { AtlasCloudIcon } from '../components/atlas-cloud-icon';
 import { CommandCodeIcon } from '../components/commandcode-icon';
 import { EvolinkIcon } from '../components/evolink-icon';
 import { FennoIcon } from '../components/fenno-icon';
+import { TypeSafeIcon } from '../components/typesafe-icon';
 import { NanoGPTIcon } from '../components/nanogpt-icon';
 import { CHANNEL_CONFIGS } from './config_channels';
 import {
@@ -162,6 +174,18 @@ export const PROVIDER_CONFIGS: Record<string, ProviderConfig> = {
     color: 'bg-purple-100 text-purple-800 border-purple-200',
     channelTypes: ['jina'],
   },
+  typesafe: {
+    provider: 'typesafe',
+    icon: TypeSafeIcon,
+    color: 'bg-blue-100 text-blue-800 border-blue-200',
+    channelTypes: ['typesafe'],
+  },
+  cloudflare: {
+    provider: 'cloudflare',
+    icon: Cloudflare,
+    color: 'bg-orange-100 text-orange-800 border-orange-200',
+    channelTypes: ['cloudflare'],
+  },
   xai: {
     provider: 'xai',
     icon: XAI,
@@ -226,7 +250,7 @@ export const PROVIDER_CONFIGS: Record<string, ProviderConfig> = {
     provider: 'bailian',
     icon: Bailian,
     color: 'bg-green-100 text-green-800 border-green-200',
-    channelTypes: ['bailian', 'bailian_anthropic'],
+    channelTypes: ['bailian', 'bailian_anthropic', 'bailian_responses'],
   },
   openrouter: {
     provider: 'openrouter',
@@ -294,6 +318,18 @@ export const PROVIDER_CONFIGS: Record<string, ProviderConfig> = {
     color: 'bg-purple-100 text-purple-800 border-purple-200',
     channelTypes: ['cline'],
   },
+  mistral_vibe: {
+    provider: 'mistral_vibe',
+    icon: Mistral,
+    color: 'bg-orange-100 text-orange-800 border-orange-200',
+    channelTypes: ['mistral_vibe'],
+  },
+  mistral_studio: {
+    provider: 'mistral_studio',
+    icon: Mistral,
+    color: 'bg-orange-100 text-orange-800 border-orange-200',
+    channelTypes: ['mistral_studio'],
+  },
   groq: {
     provider: 'groq',
     icon: Groq,
@@ -304,7 +340,7 @@ export const PROVIDER_CONFIGS: Record<string, ProviderConfig> = {
     provider: 'zenmux',
     icon: ZenMux,
     color: 'bg-gray-100 text-gray-800 border-gray-200',
-    channelTypes: ['zenmux', 'zenmux_responses', 'zenmux_anthropic', 'zenmux_gemini'],
+    channelTypes: ['zenmux', 'zenmux_responses', 'zenmux_anthropic', 'zenmux_gemini', 'zenmux_video'],
   },
   commandcode: {
     provider: 'commandcode',

@@ -2,6 +2,7 @@ package biz
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,14 +11,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/looplj/axonhub/internal/authz"
+	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/ent/channel"
 	"github.com/looplj/axonhub/internal/ent/enttest"
 	"github.com/looplj/axonhub/internal/objects"
 	"github.com/looplj/axonhub/llm/httpclient"
+	mistralvibe "github.com/looplj/axonhub/llm/transformer/mistral/vibe"
 	"github.com/looplj/axonhub/llm/transformer/xai/subscription"
 )
 
@@ -199,6 +203,81 @@ func TestExtractJSONArrayWithGeminiModels(t *testing.T) {
 	})
 }
 
+func TestModelFetcher_ParseModelPricingResponseRawShapes(t *testing.T) {
+	fetcher := NewModelFetcher(nil, nil)
+	tests := []struct {
+		name string
+		body string
+		want []string
+	}{
+		{
+			name: "direct array",
+			body: `[{"id":"direct-model"}]`,
+			want: []string{"direct-model"},
+		},
+		{
+			name: "data and gemini models wrapper",
+			body: `{"data":[{"id":"data-model"}],"models":[{"name":"models/gemini-model"}]}`,
+			want: []string{"data-model", "gemini-model"},
+		},
+		{
+			name: "regex array fallback",
+			body: `invalid envelope: [{"id":"fallback-model"}] trailing content`,
+			want: []string{"fallback-model"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			models, err := fetcher.parseModelsResponse(channel.TypeOpenai, []byte(tt.body))
+			require.NoError(t, err)
+			ids := make([]string, 0, len(models))
+			for _, model := range models {
+				ids = append(ids, model.ID)
+			}
+			require.Equal(t, tt.want, ids)
+		})
+	}
+}
+
+func TestModelFetcher_ParseModelPricingResponseSharesDuplicatePricePointer(t *testing.T) {
+	fetcher := NewModelFetcher(nil, nil)
+	models, err := fetcher.parseModelsResponse(channel.TypeOpenai, []byte(`[
+		{"id":"same-model","pricing":{"prompt":"0.0000006"}},
+		{"id":"same-model","pricing":{"prompt":"0.0000006"}}
+	]`))
+	require.NoError(t, err)
+	require.Len(t, models, 2)
+	require.Same(t, models[0].Pricing, models[1].Pricing)
+	require.Len(t, lo.Uniq(models), 1)
+}
+
+func TestModelFetcher_ParseModelPricingResponseAttachesExtractedPricing(t *testing.T) {
+	fetcher := NewModelFetcher(nil, nil)
+
+	models, err := fetcher.parseModelsResponse(channel.TypeOpenai, []byte(`{"data":[
+		{"id":"priced-model","pricing":{"prompt":"0.0000006","completion":"0.0000003"}},
+		{"id":"unpriced-model"}
+	]}`))
+	require.NoError(t, err)
+	require.Len(t, models, 2)
+
+	// A supported provider's response with pricing must carry the extracted
+	// prices on the model, not just its ID.
+	require.NotNil(t, models[0].Pricing)
+	require.Len(t, models[0].Pricing.Items, 2)
+	require.Equal(t, objects.PriceItemCodeUsage, models[0].Pricing.Items[0].ItemCode)
+	require.Equal(t, objects.PricingModeUsagePerUnit, models[0].Pricing.Items[0].Pricing.Mode)
+	require.NotNil(t, models[0].Pricing.Items[0].Pricing.UsagePerUnit)
+	require.Equal(t, "0.6", models[0].Pricing.Items[0].Pricing.UsagePerUnit.String())
+	require.Equal(t, objects.PriceItemCodeCompletion, models[0].Pricing.Items[1].ItemCode)
+	require.NotNil(t, models[0].Pricing.Items[1].Pricing.UsagePerUnit)
+	require.Equal(t, "0.3", models[0].Pricing.Items[1].Pricing.UsagePerUnit.String())
+
+	// Models without any positive cost stay unpriceable (nil pricing).
+	require.Nil(t, models[1].Pricing)
+}
+
 func TestPrepareModelsEndpoint(t *testing.T) {
 	fetcher := NewModelFetcher(nil, nil)
 
@@ -281,6 +360,42 @@ func TestPrepareModelsEndpoint(t *testing.T) {
 			expectedURL: "https://open.bigmodel.cn/api/v4/models",
 		},
 		{
+			name:        "ZhipuAnthropic with raw URL marker (#)",
+			channelType: channel.TypeZhipuAnthropic,
+			baseURL:     "https://custom-proxy.example.com/v1#",
+			expectedURL: "https://custom-proxy.example.com/v1/models",
+		},
+		{
+			name:        "ZaiAnthropic with raw URL marker (#)",
+			channelType: channel.TypeZaiAnthropic,
+			baseURL:     "https://custom-proxy.example.com/v1#",
+			expectedURL: "https://custom-proxy.example.com/v1/models",
+		},
+		{
+			name:        "ZaiAnthropic with /v1 suffix",
+			channelType: channel.TypeZaiAnthropic,
+			baseURL:     "https://custom-proxy.example.com/v1",
+			expectedURL: "https://custom-proxy.example.com/v1/models",
+		},
+		{
+			name:        "Zai with raw URL marker (#)",
+			channelType: channel.TypeZai,
+			baseURL:     "https://custom-proxy.example.com/v1#",
+			expectedURL: "https://custom-proxy.example.com/v1/models",
+		},
+		{
+			name:        "Zai with /v1 suffix",
+			channelType: channel.TypeZai,
+			baseURL:     "https://custom-proxy.example.com/v1",
+			expectedURL: "https://custom-proxy.example.com/v1/models",
+		},
+		{
+			name:        "Zhipu with raw URL marker on official path",
+			channelType: channel.TypeZhipu,
+			baseURL:     "https://open.bigmodel.cn/api/paas/v4#",
+			expectedURL: "https://open.bigmodel.cn/api/paas/v4/models",
+		},
+		{
 			name:        "DeepseekAnthropic",
 			channelType: channel.TypeDeepseekAnthropic,
 			baseURL:     "https://api.deepseek.com/anthropic",
@@ -317,6 +432,12 @@ func TestPrepareModelsEndpoint(t *testing.T) {
 			expectedURL: "https://generativelanguage.googleapis.com/v1beta/models",
 		},
 		{
+			name:        "Gemini with version override marker",
+			channelType: channel.TypeGemini,
+			baseURL:     "https://gateway.example.com/api/google/#",
+			expectedURL: "https://gateway.example.com/api/google/models",
+		},
+		{
 			name:        "OpenAI with /v1 suffix",
 			channelType: channel.TypeOpenai,
 			baseURL:     "https://api.openai.com/v1",
@@ -345,6 +466,12 @@ func TestPrepareModelsEndpoint(t *testing.T) {
 			channelType: channel.TypeOpenai,
 			baseURL:     "ws://api.example.com/v1",
 			expectedURL: "http://api.example.com/v1/models",
+		},
+		{
+			name:        "Bailian realtime WebSocket host",
+			channelType: channel.TypeBailian,
+			baseURL:     "wss://workspace.cn-beijing.maas.aliyuncs.com",
+			expectedURL: "https://workspace.cn-beijing.maas.aliyuncs.com/v1/models",
 		},
 		{
 			name:        "Deepseek",
@@ -442,6 +569,24 @@ func TestPrepareModelsEndpoint(t *testing.T) {
 			baseURL:     "https://api.commandcode.ai/provider/v1/",
 			expectedURL: "https://api.commandcode.ai/provider/v1/models",
 		},
+		{
+			name:        "Mistral Studio with /v1 suffix",
+			channelType: channel.TypeMistralStudio,
+			baseURL:     "https://api.mistral.ai/v1",
+			expectedURL: "https://api.mistral.ai/v1/models",
+		},
+		{
+			name:        "Mistral Studio without /v1 suffix",
+			channelType: channel.TypeMistralStudio,
+			baseURL:     "https://api.mistral.ai",
+			expectedURL: "https://api.mistral.ai/v1/models",
+		},
+		{
+			name:        "Mistral Vibe with /v1 suffix",
+			channelType: channel.TypeMistralVibe,
+			baseURL:     "https://api.mistral.ai/v1",
+			expectedURL: "https://api.mistral.ai/v1/models",
+		},
 	}
 
 	for _, tt := range tests {
@@ -493,6 +638,54 @@ func TestPrepareModelsEndpointHeaders(t *testing.T) {
 			t.Errorf("Expected no Anthropic-Version header for Anthropic-like channels, got %q", headers.Get("Anthropic-Version"))
 		}
 	})
+
+	t.Run("Mistral Vibe sets Vibe CLI User-Agent header", func(t *testing.T) {
+		_, headers := fetcher.prepareModelsEndpoint(channel.TypeMistralVibe, "https://api.mistral.ai/v1")
+		assert.Equal(t, mistralvibe.DefaultUserAgent, headers.Get("User-Agent"))
+	})
+
+	t.Run("Mistral Studio does not set Vibe CLI User-Agent header", func(t *testing.T) {
+		_, headers := fetcher.prepareModelsEndpoint(channel.TypeMistralStudio, "https://api.mistral.ai/v1")
+		assert.Empty(t, headers.Get("User-Agent"))
+	})
+}
+
+func TestFetchModelsMistralVibeUserAgent(t *testing.T) {
+	var gotUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"mistral-vibe-cli-latest"}]}`))
+	}))
+	defer srv.Close()
+
+	fetcher := NewModelFetcher(httpclient.NewHttpClientWithClient(srv.Client()), nil)
+	res, err := fetcher.FetchModels(t.Context(), FetchModelsInput{
+		ChannelType: string(channel.TypeMistralVibe),
+		BaseURL:     srv.URL + "/v1",
+		APIKey:      lo.ToPtr("sk-vibe-test"),
+	})
+	require.NoError(t, err)
+	require.Nil(t, res.Error)
+	require.Equal(t, mistralvibe.DefaultUserAgent, gotUA)
+	require.Equal(t, []ModelIdentify{{ID: "mistral-vibe-cli-latest"}}, res.Models)
+}
+
+func TestPrepareModelsEndpointWithVertexBinding(t *testing.T) {
+	fetcher := NewModelFetcher(nil, nil)
+	projectID := "  project-123  "
+	region := " global "
+
+	got, _ := fetcher.prepareModelsEndpointWithVertexBinding(
+		channel.TypeGeminiVertex,
+		"https://aiplatform.googleapis.com/v1",
+		&projectID,
+		&region,
+	)
+	want := "https://aiplatform.googleapis.com/v1/projects/project-123/locations/global/publishers/google/models"
+	if got != want {
+		t.Fatalf("prepareModelsEndpointWithVertexBinding() URL = %q, want %q", got, want)
+	}
 }
 
 func TestFetchModelsGeminiPagination(t *testing.T) {
@@ -563,6 +756,35 @@ func TestFetchModelsGeminiPagination(t *testing.T) {
 	}
 }
 
+// TestFetchModelsFamilyAnthropicWithRawURLMarker reproduces #2479: a Zai/Zhipu
+// Anthropic-format channel pointed at an OpenAI-compatible relay must send the
+// model-list probe to <relay>/models when the base URL carries the raw "#" marker,
+// instead of appending the official family path (/paas/v4/models).
+func TestFetchModelsFamilyAnthropicWithRawURLMarker(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"glm-5.2"},{"id":"glm-5.1"}]}`))
+	}))
+	defer server.Close()
+
+	fetcher := NewModelFetcher(httpclient.NewHttpClientWithClient(server.Client()), nil)
+	apiKey := "test-key"
+
+	result, err := fetcher.FetchModels(context.Background(), FetchModelsInput{
+		ChannelType: channel.TypeZaiAnthropic.String(),
+		BaseURL:     server.URL + "/v1#",
+		APIKey:      &apiKey,
+	})
+
+	require.NoError(t, err)
+	require.Nil(t, result.Error)
+	assert.Equal(t, []ModelIdentify{{ID: "glm-5.2"}, {ID: "glm-5.1"}}, result.Models)
+}
+
 func TestFetchModelsWithChannelIDUsesStoredCredentialsOnlyForStoredEndpoint(t *testing.T) {
 	var gotAuth string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -610,6 +832,90 @@ func TestFetchModelsWithChannelIDUsesStoredCredentialsOnlyForStoredEndpoint(t *t
 	if len(result.Models) != 1 || result.Models[0].ID != "stored-model" {
 		t.Fatalf("unexpected models: %#v", result.Models)
 	}
+}
+
+func TestFetchModelsWithSavedOpenAIRealtimeEndpoint(t *testing.T) {
+	ctx := authz.WithSystemBypass(t.Context(), "test")
+	db := enttest.NewEntClient(t, "sqlite3", "file:fetch_models_saved_realtime?mode=memory&_fk=0")
+	defer db.Close()
+
+	for _, tc := range []struct {
+		name, saved, requested string
+		allowed                bool
+	}{
+		{"exact match", "wss://realtime.example.test:8443/v1/", "https://realtime.example.test:8443", true},
+		{"explicit default", "wss://api.openai.com", "https://api.openai.com", true},
+		{"implicit default", "", "https://api.openai.com", false},
+		{"different host", "wss://realtime.example.test", "https://other.example.test", false},
+		{"different port", "wss://realtime.example.test:8443", "https://realtime.example.test", false},
+		{"international hostname", "wss://例子.com/v1", "https://xn--fsqu00a.com", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch, err := db.Channel.Create().
+				SetName(tc.name).
+				SetType(channel.TypeOpenai).
+				SetBaseURL("https://ordinary.example.test/v1").
+				SetCredentials(objects.ChannelCredentials{APIKey: "stored-test-key"}).
+				SetSupportedModels([]string{"test-model"}).
+				SetDefaultTestModel("test-model").
+				SetSettings(&objects.ChannelSettings{Realtime: &objects.ChannelRealtimeConfig{
+					Enabled: true, Protocol: "openai/realtime-ws", BaseURL: tc.saved, Path: "/v1/realtime",
+				}}).
+				Save(ctx)
+			require.NoError(t, err)
+
+			var requests []*http.Request
+			client := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				requests = append(requests, req)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"data":[{"id":"test-model"}]}`)),
+				}, nil
+			})}
+			fetcher := NewModelFetcher(httpclient.NewHttpClientWithClient(client), &ChannelService{AbstractService: &AbstractService{db: db}})
+			result, err := fetcher.FetchModels(ctx, FetchModelsInput{
+				ChannelType: ch.Type.String(), BaseURL: tc.requested, ChannelID: &ch.ID,
+			})
+			require.NoError(t, err)
+			if !tc.allowed {
+				require.Empty(t, requests)
+				require.NotNil(t, result.Error)
+				require.Contains(t, *result.Error, "API key is required")
+				return
+			}
+			require.Nil(t, result.Error)
+			require.Len(t, requests, 1)
+			require.Equal(t, tc.requested+"/v1/models", requests[0].URL.String())
+			require.Equal(t, "Bearer stored-test-key", requests[0].Header.Get("Authorization"))
+			require.Equal(t, []ModelIdentify{{ID: "test-model"}}, result.Models)
+		})
+	}
+}
+
+func TestFetchModelsInputMatchesSavedOpenAIRealtime(t *testing.T) {
+	cfg := &objects.ChannelRealtimeConfig{
+		Enabled: true, Protocol: "openai/realtime-ws", BaseURL: "wss://Proxy.Example.test:443/v1/", Path: "/v1/realtime",
+	}
+	ch := &ent.Channel{
+		Type: channel.TypeOpenai, BaseURL: "https://api.openai.com/v1",
+		Settings: &objects.ChannelSettings{Realtime: cfg},
+	}
+	input := FetchModelsInput{ChannelType: "openai", BaseURL: "https://proxy.example.test"}
+	require.True(t, fetchModelsInputMatchesOpenAIRealtime(input, ch))
+	for _, address := range []string{"http://proxy.example.test", "https://other.example.test", "https://proxy.example.test:8443", "https://proxy.example.test/custom"} {
+		changed := input
+		changed.BaseURL = address
+		require.False(t, fetchModelsInputMatchesOpenAIRealtime(changed, ch), address)
+	}
+	cfg.Enabled = false
+	require.False(t, fetchModelsInputMatchesOpenAIRealtime(input, ch))
+	cfg.Enabled = true
+	cfg.Path = "/invalid"
+	require.False(t, fetchModelsInputMatchesOpenAIRealtime(input, ch))
+	cfg.Path = "/v1/realtime"
+	ch.Type = channel.TypeBailian
+	input.ChannelType = ch.Type.String()
+	require.False(t, fetchModelsInputMatchesOpenAIRealtime(input, ch))
 }
 
 func TestFetchModelsClineWithChannelIDUsesStoredProxyWithoutCredentials(t *testing.T) {
@@ -1133,4 +1439,102 @@ func TestFetchModelsCommandCodeRejectsHTTP(t *testing.T) {
 		require.Contains(t, *result.Error, "HTTPS")
 	}
 	require.Zero(t, calls.Load())
+}
+
+func TestFetchModelsAppliesHeaderOverrideOperationsFromSettings(t *testing.T) {
+	var gotAPIKey, gotAuth string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAPIKey = r.Header.Get("X-Api-Key")
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"override-model"}]}`))
+	}))
+	defer server.Close()
+
+	client := enttest.NewEntClient(t, "sqlite3", "file:fetch_models_header_override?mode=memory&_fk=0")
+	defer client.Close()
+
+	ctx := authz.WithSystemBypass(context.Background(), "test")
+	ch, err := client.Channel.Create().
+		SetName("header-override").
+		SetType(channel.TypeOpenai).
+		SetBaseURL(server.URL).
+		SetCredentials(objects.ChannelCredentials{APIKey: "stored-secret"}).
+		SetSupportedModels([]string{"override-model"}).
+		SetDefaultTestModel("override-model").
+		SetSettings(&objects.ChannelSettings{
+			HeaderOverrideOperations: []objects.OverrideOperation{
+				{Op: objects.OverrideOpSet, Path: "x-api-key", Value: "override-secret"},
+				{Op: objects.OverrideOpDelete, Path: "Authorization"},
+			},
+		}).
+		Save(ctx)
+	require.NoError(t, err)
+
+	fetcher := NewModelFetcher(
+		httpclient.NewHttpClientWithClient(server.Client()),
+		&ChannelService{AbstractService: &AbstractService{db: client}},
+	)
+
+	result, err := fetcher.FetchModels(ctx, FetchModelsInput{
+		ChannelType: channel.TypeOpenai.String(),
+		BaseURL:     server.URL + "/",
+		ChannelID:   &ch.ID,
+	})
+	require.NoError(t, err)
+	require.Nil(t, result.Error)
+	require.Len(t, result.Models, 1)
+	require.Equal(t, "override-model", result.Models[0].ID)
+
+	assert.Equal(t, "override-secret", gotAPIKey,
+		"the channel's header override must be applied to the /models probe request")
+	assert.Empty(t, gotAuth,
+		"a delete override must remove the standard Authorization header from the probe")
+}
+
+func TestFetchModelsAppliesLegacyOverrideHeaders(t *testing.T) {
+	var gotAPIKey string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAPIKey = r.Header.Get("X-Api-Key")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"legacy-model"}]}`))
+	}))
+	defer server.Close()
+
+	client := enttest.NewEntClient(t, "sqlite3", "file:fetch_models_header_override_legacy?mode=memory&_fk=0")
+	defer client.Close()
+
+	ctx := authz.WithSystemBypass(context.Background(), "test")
+	ch, err := client.Channel.Create().
+		SetName("legacy-header-override").
+		SetType(channel.TypeOpenai).
+		SetBaseURL(server.URL).
+		SetCredentials(objects.ChannelCredentials{APIKey: "stored-secret"}).
+		SetSupportedModels([]string{"legacy-model"}).
+		SetDefaultTestModel("legacy-model").
+		SetSettings(&objects.ChannelSettings{
+			OverrideHeaders: []objects.HeaderEntry{{Key: "x-api-key", Value: "legacy-secret"}},
+		}).
+		Save(ctx)
+	require.NoError(t, err)
+
+	fetcher := NewModelFetcher(
+		httpclient.NewHttpClientWithClient(server.Client()),
+		&ChannelService{AbstractService: &AbstractService{db: client}},
+	)
+
+	result, err := fetcher.FetchModels(ctx, FetchModelsInput{
+		ChannelType: channel.TypeOpenai.String(),
+		BaseURL:     server.URL + "/",
+		ChannelID:   &ch.ID,
+	})
+	require.NoError(t, err)
+	require.Nil(t, result.Error)
+	require.Len(t, result.Models, 1)
+	require.Equal(t, "legacy-model", result.Models[0].ID)
+
+	assert.Equal(t, "legacy-secret", gotAPIKey,
+		"the deprecated OverrideHeaders list must still be applied to the probe request")
 }

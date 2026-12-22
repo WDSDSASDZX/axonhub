@@ -24,12 +24,17 @@ import (
 	"github.com/looplj/axonhub/internal/log"
 	"github.com/looplj/axonhub/internal/objects"
 	"github.com/looplj/axonhub/internal/pkg/xcache"
+	"github.com/looplj/axonhub/internal/pkg/xerrors"
 	"github.com/looplj/axonhub/internal/pkg/xregexp"
 	"github.com/looplj/axonhub/internal/pkg/xtime"
+	"github.com/looplj/axonhub/internal/scopes"
+	"github.com/looplj/axonhub/internal/server/safeguards"
 	"github.com/looplj/axonhub/llm/httpclient"
 )
 
 const (
+	legacyQuotaEnforcementSettingsKey = "quota_enforcement_settings"
+
 	maxRetryResponseTimeoutSeconds  = 600
 	maxChannelSettingUpdateAttempts = 5
 )
@@ -44,7 +49,7 @@ const (
 	// SystemKeySecretKey is the key used to store the secret key in the system table.
 	//
 	//nolint:gosec // Not a secret.
-	SystemKeySecretKey = "system_jwt_secret_key"
+	SystemKeySecretKey = scopes.SystemJWTSecretKey
 
 	// SystemKeyBrandName is the key for the brand name.
 	SystemKeyBrandName = "system_brand_name"
@@ -118,7 +123,13 @@ const (
 
 	// SystemKeyQuotaEnforcementSettings is the key used to store the quota enforcement settings.
 	// The value is JSON-encoded QuotaEnforcementSettings struct.
-	SystemKeyQuotaEnforcementSettings = "quota_enforcement_settings"
+	SystemKeyQuotaEnforcementSettings = legacyQuotaEnforcementSettingsKey
+
+	// SystemKeyQuotaRoutingSettings is the key used to store quota routing settings.
+	SystemKeyQuotaRoutingSettings = "quota_routing_settings"
+
+	// SystemKeyQuotaRoutingMigrationDone marks completion of quota routing migration.
+	SystemKeyQuotaRoutingMigrationDone = "quota_routing_migration_done"
 
 	// SystemKeySecuritySettings is the key used to store security settings.
 	// The value is JSON-encoded SecuritySettings struct.
@@ -145,75 +156,22 @@ type VideoStorageSettings struct {
 	ScanLimit int `json:"scan_limit"`
 }
 
-// QuotaEnforcementMode defines how quota enforcement is applied.
-type QuotaEnforcementMode string
-
-const (
-	// QuotaEnforcementModeExhaustedOnly filters out channels with exhausted quota only.
-	QuotaEnforcementModeExhaustedOnly QuotaEnforcementMode = "exhausted_only"
-	// QuotaEnforcementModeDePrioritize deprioritizes exhausted channels and penalizes warning channels.
-	QuotaEnforcementModeDePrioritize QuotaEnforcementMode = "de_prioritize"
-)
-
-func (m QuotaEnforcementMode) MarshalGQL(w io.Writer) {
-	var s string
-
-	switch m {
-	case QuotaEnforcementModeExhaustedOnly:
-		s = "EXHAUSTED_ONLY"
-	case QuotaEnforcementModeDePrioritize:
-		s = "DE_PRIORITIZE"
-	default:
-		s = "EXHAUSTED_ONLY"
-	}
-
-	_, _ = io.WriteString(w, `"`+s+`"`)
+// QuotaRoutingSettings represents the quota routing policy.
+type QuotaRoutingSettings struct {
+	DefaultMode objects.QuotaRoutingMode `json:"defaultMode"`
 }
 
-func (m *QuotaEnforcementMode) UnmarshalGQL(v any) error {
-	str, ok := v.(string)
-	if !ok {
-		return fmt.Errorf("QuotaEnforcementMode must be a string")
-	}
-
-	switch str {
-	case "EXHAUSTED_ONLY":
-		*m = QuotaEnforcementModeExhaustedOnly
-	case "DE_PRIORITIZE":
-		*m = QuotaEnforcementModeDePrioritize
-	default:
-		return fmt.Errorf("invalid QuotaEnforcementMode: %s", str)
-	}
-
-	return nil
+// QuotaRoutingSettingsProvider supplies the effective quota routing settings.
+type QuotaRoutingSettingsProvider interface {
+	QuotaRoutingSettingsOrDefault(ctx context.Context) QuotaRoutingSettings
 }
 
-func (m *QuotaEnforcementMode) UnmarshalJSON(data []byte) error {
-	var raw string
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return fmt.Errorf("invalid QuotaEnforcementMode: %w", err)
-	}
-
-	switch raw {
-	case "EXHAUSTED_ONLY", string(QuotaEnforcementModeExhaustedOnly):
-		*m = QuotaEnforcementModeExhaustedOnly
-	case "DE_PRIORITIZE", string(QuotaEnforcementModeDePrioritize):
-		*m = QuotaEnforcementModeDePrioritize
-	default:
-		return fmt.Errorf("invalid QuotaEnforcementMode: %q", raw)
-	}
-
-	return nil
-}
-
-// QuotaEnforcementSettings represents quota enforcement configuration.
-type QuotaEnforcementSettings struct {
-	// Enabled controls whether quota enforcement is active.
-	Enabled bool `json:"enabled"`
-	// Mode defines how quota is enforced.
-	Mode QuotaEnforcementMode `json:"mode"`
-	// AllowedChannelIDs contains channel IDs that bypass quota filtering.
-	AllowedChannelIDs []int `json:"allowedChannelIDs"`
+type legacyQuotaEnforcementSettings struct {
+	Enabled           bool   `json:"enabled"`
+	ExhaustedOnly     bool   `json:"exhaustedOnly"`
+	DePrioritize      bool   `json:"dePrioritize"`
+	AllowedChannelIDs []int  `json:"allowedChannelIDs"`
+	Mode              string `json:"mode"`
 }
 
 // SecuritySettings represents system-wide request access controls.
@@ -280,11 +238,23 @@ type autoBackupSettingsJSON struct {
 
 // StoragePolicy represents the storage policy configuration.
 type StoragePolicy struct {
-	StoreChunks       bool            `json:"store_chunks"`
-	LivePreview       bool            `json:"live_preview"`
-	StoreRequestBody  bool            `json:"store_request_body"`
-	StoreResponseBody bool            `json:"store_response_body"`
-	CleanupOptions    []CleanupOption `json:"cleanup_options"`
+	StoreChunks        bool            `json:"store_chunks"`
+	LivePreview        bool            `json:"live_preview"`
+	StoreRequestBody   bool            `json:"store_request_body"`
+	DiscardBase64Media bool            `json:"discard_base64_media"`
+	RequestBodyZstd    *bool           `json:"request_body_zstd,omitempty"`
+	StoreResponseBody  bool            `json:"store_response_body"`
+	CleanupOptions     []CleanupOption `json:"cleanup_options"`
+}
+
+type UpdateStoragePolicyInput struct {
+	StoreChunks        bool
+	LivePreview        bool
+	StoreRequestBody   bool
+	DiscardBase64Media *bool
+	RequestBodyZstd    *bool
+	StoreResponseBody  bool
+	CleanupOptions     []CleanupOption
 }
 
 // CleanupOption represents cleanup configuration for a specific resource type.
@@ -441,8 +411,12 @@ type AutoDisableChannel struct {
 	// Enabled controls whether auto-disable channel is active
 	Enabled bool `json:"enabled"`
 
-	// Statuses defines the status codes and times to auto-disable a channel
-	Statuses []AutoDisableChannelStatus `json:"statuses"`
+	// Rules are the global auto-disable rules, sharing the channel rule shape.
+	Rules []objects.APIKeyAutoDisableRule `json:"rules"`
+
+	// Statuses is read-only compatibility for legacy retry_policy JSON. It is
+	// migrated into Rules by normalizeRetryPolicy and never written back.
+	Statuses []AutoDisableChannelStatus `json:"statuses,omitempty"`
 }
 
 type AutoDisableChannelStatus struct {
@@ -709,8 +683,10 @@ func (p *ProbeFrequency) UnmarshalGQL(v any) error {
 type SystemServiceParams struct {
 	fx.In
 
-	CacheConfig xcache.Config
-	Ent         *ent.Client
+	SafeguardsConfig safeguards.Config `optional:"true"`
+	RequestBodyZstd  bool              `name:"request_body_zstd" optional:"true"`
+	CacheConfig      xcache.Config
+	Ent              *ent.Client
 }
 
 func NewSystemService(params SystemServiceParams) *SystemService {
@@ -718,26 +694,30 @@ func NewSystemService(params SystemServiceParams) *SystemService {
 		AbstractService: &AbstractService{
 			db: params.Ent,
 		},
-		CacheConfig: params.CacheConfig,
-		Cache:       xcache.NewFromConfig[ent.System](params.CacheConfig),
+		safeguardsDefaults: params.SafeguardsConfig,
+		requestBodyZstd:    params.RequestBodyZstd,
+		CacheConfig:        params.CacheConfig,
+		Cache:              xcache.NewFromConfig[ent.System](params.CacheConfig),
 	}
 }
 
 type SystemService struct {
 	*AbstractService
 
+	safeguardsDefaults safeguards.Config
+	requestBodyZstd    bool
+
 	CacheConfig xcache.Config
 	Cache       xcache.Cache[ent.System]
 
 	mu           sync.RWMutex
 	timeLocation *time.Location
+
+	missing missingSystemValues
 }
 
 func (s *SystemService) IsInitialized(ctx context.Context) (bool, error) {
-	ctx = authz.WithSystemBypass(ctx, "system-is-initialized")
-	client := s.entFromContext(ctx)
-
-	sys, err := client.System.Query().Where(system.KeyEQ(SystemKeyInitialized)).Only(ctx)
+	sys, err := s.querySystemRow(ctx, SystemKeyInitialized)
 	if err != nil {
 		if ent.IsNotFound(err) {
 			return false, nil
@@ -790,7 +770,9 @@ func (s *SystemService) Initialize(ctx context.Context, params *InitializeSystem
 		}
 	}()
 
-	ctx = ent.NewContext(ctx, tx.Client())
+	// Expose the transaction itself, not only its client, so after-commit work such as cache
+	// invalidation runs once setup commits.
+	ctx = ent.NewContext(ent.NewTxContext(ctx, tx), tx.Client())
 
 	hashedPassword, err := HashPassword(params.OwnerPassword)
 	if err != nil {
@@ -885,8 +867,14 @@ func (s *SystemService) Initialize(ctx context.Context, params *InitializeSystem
 	return nil
 }
 
-// SecretKey retrieves the JWT secret key from system settings.
+// SecretKey retrieves the JWT signing key for a System principal only.
+// Authorization runs before any cache read; ordinary settings scopes and privacy
+// Allow decisions do not grant access to this internal credential.
 func (s *SystemService) SecretKey(ctx context.Context) (string, error) {
+	if err := authz.RequireSystemPrincipal(ctx); err != nil {
+		return "", err
+	}
+
 	value, err := s.getSystemValue(ctx, SystemKeySecretKey)
 	if err != nil {
 		if ent.IsNotFound(err) {
@@ -916,10 +904,7 @@ func (s *SystemService) StoreChunks(ctx context.Context) (bool, error) {
 
 // BrandName retrieves the brand name.
 func (s *SystemService) BrandName(ctx context.Context) (string, error) {
-	ctx = authz.WithSystemBypass(ctx, "system-brand-name")
-	client := s.entFromContext(ctx)
-
-	sys, err := client.System.Query().Where(system.KeyEQ(SystemKeyBrandName)).Only(ctx)
+	sys, err := s.querySystemRow(ctx, SystemKeyBrandName)
 	if err != nil {
 		if ent.IsNotFound(err) {
 			return "", nil
@@ -938,10 +923,7 @@ func (s *SystemService) SetBrandName(ctx context.Context, brandName string) erro
 
 // BrandLogo retrieves the brand logo (base64 encoded).
 func (s *SystemService) BrandLogo(ctx context.Context) (string, error) {
-	ctx = authz.WithSystemBypass(ctx, "system-brand-logo")
-	client := s.entFromContext(ctx)
-
-	sys, err := client.System.Query().Where(system.KeyEQ(SystemKeyBrandLogo)).Only(ctx)
+	sys, err := s.querySystemRow(ctx, SystemKeyBrandLogo)
 	if err != nil {
 		if ent.IsNotFound(err) {
 			return "", nil
@@ -960,10 +942,7 @@ func (s *SystemService) SetBrandLogo(ctx context.Context, brandLogo string) erro
 
 // Title retrieves the browser page title.
 func (s *SystemService) Title(ctx context.Context) (string, error) {
-	ctx = authz.WithSystemBypass(ctx, "system-title")
-	client := s.entFromContext(ctx)
-
-	sys, err := client.System.Query().Where(system.KeyEQ(SystemKeyTitle)).Only(ctx)
+	sys, err := s.querySystemRow(ctx, SystemKeyTitle)
 	if err != nil {
 		if ent.IsNotFound(err) {
 			return "", nil
@@ -980,22 +959,125 @@ func (s *SystemService) SetTitle(ctx context.Context, title string) error {
 	return s.setSystemValue(ctx, SystemKeyTitle, title)
 }
 
+// systemValueMissingTTL bounds how long another instance keeps using a default after the key is
+// saved for the first time; the instance that saves it forgets the miss immediately.
+const systemValueMissingTTL = 10 * time.Second
+
+// errSystemValueNotSet is returned for keys known to have no row; it satisfies ent.IsNotFound
+// so callers keep falling back to their defaults.
+var errSystemValueNotSet error = &ent.NotFoundError{}
+
+// missingSystemValues remembers keys that have no row yet. Most settings are never saved and fall
+// back to defaults, so without it every lookup on the request path would query the database again.
+//
+// Entries stay in process memory: a shared cache could not order a miss recorded by another
+// instance against a write made here. Within the process every write bumps generation, and a
+// lookup only records its miss if no write happened since it started, so a lookup that read
+// before a write (or before its commit) can never hide the saved value.
+type missingSystemValues struct {
+	mu         sync.Mutex
+	generation uint64
+	expiry     map[string]time.Time
+}
+
+func (m *missingSystemValues) contains(key string, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	expiry, ok := m.expiry[key]
+	if !ok {
+		return false
+	}
+
+	if !now.Before(expiry) {
+		delete(m.expiry, key)
+
+		return false
+	}
+
+	return true
+}
+
+// snapshot returns the write generation; take it before querying the database.
+func (m *missingSystemValues) snapshot() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.generation
+}
+
+// remember records a miss unless a write happened after snapshot, which would make it stale.
+func (m *missingSystemValues) remember(key string, generation uint64, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if generation != m.generation {
+		return
+	}
+
+	if m.expiry == nil {
+		m.expiry = make(map[string]time.Time)
+	}
+
+	m.expiry[key] = now.Add(systemValueMissingTTL)
+}
+
+// forget drops the miss for key and discards misses from lookups still in flight.
+func (m *missingSystemValues) forget(key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.generation++
+	delete(m.expiry, key)
+}
+
+// getSystemValue is a host read: what it returns, caches, and loads on a miss does not depend on
+// who triggered it. Callers that expose a setting must authorize at their own boundary.
 func (s *SystemService) getSystemValue(ctx context.Context, key string) (string, error) {
+	// A transaction must see its own writes, which another request may have shadowed in the caches
+	// with the committed state, and what it reads may be uncommitted or an older snapshot. So it
+	// bypasses both caches and never fills them.
+	if ent.TxFromContext(ctx) != nil {
+		sys, err := s.querySystemRow(ctx, key)
+		if err != nil {
+			return "", fmt.Errorf("failed to get system value: %w", err)
+		}
+
+		return sys.Value, nil
+	}
+
 	cacheKey := "system:" + key
 	if v, err := s.Cache.Get(ctx, cacheKey); err == nil {
 		return v.Value, nil
 	}
 
-	client := s.entFromContext(ctx)
+	now := time.Now()
+	if s.missing.contains(key, now) {
+		return "", fmt.Errorf("failed to get system value: %w", errSystemValueNotSet)
+	}
 
-	sys, err := client.System.Query().Where(system.KeyEQ(key)).Only(ctx)
+	generation := s.missing.snapshot()
+
+	sys, err := s.querySystemRow(ctx, key)
 	if err != nil {
+		if ent.IsNotFound(err) {
+			s.missing.remember(key, generation, now)
+		}
+
 		return "", fmt.Errorf("failed to get system value: %w", err)
 	}
 
 	_ = s.Cache.Set(ctx, cacheKey, *sys)
 
 	return sys.Value, nil
+}
+
+// querySystemRow reads a setting row from the database, bypassing the caches, as a host read that
+// keeps the caller's transaction client.
+func (s *SystemService) querySystemRow(ctx context.Context, key string) (*ent.System, error) {
+	return authz.RunAsHost(ctx, s.entFromContext(ctx), "system-settings-read", func(hostCtx context.Context) (*ent.System, error) {
+		return ent.FromContext(hostCtx).System.Query().Where(system.KeyEQ(key)).Only(hostCtx)
+	})
 }
 
 // setSystemValue sets or updates a system key-value pair.
@@ -1062,6 +1144,15 @@ func (s *SystemService) StoragePolicyOrDefault(ctx context.Context) *StoragePoli
 	return policy
 }
 
+// RequestBodyZstdEnabled resolves the override in the policy already loaded by the caller.
+func (s *SystemService) RequestBodyZstdEnabled(policy *StoragePolicy) bool {
+	if policy != nil && policy.RequestBodyZstd != nil {
+		return *policy.RequestBodyZstd
+	}
+
+	return s.requestBodyZstd
+}
+
 // SetStoragePolicy sets the storage policy configuration.
 func (s *SystemService) SetStoragePolicy(ctx context.Context, policy *StoragePolicy) error {
 	for _, opt := range policy.CleanupOptions {
@@ -1070,7 +1161,22 @@ func (s *SystemService) SetStoragePolicy(ctx context.Context, policy *StoragePol
 		}
 	}
 
-	jsonBytes, err := json.Marshal(policy)
+	updated := *policy
+	if updated.RequestBodyZstd == nil {
+		row, err := s.querySystemRow(ctx, SystemKeyStoragePolicy)
+		if err != nil && !ent.IsNotFound(err) {
+			return fmt.Errorf("failed to load existing storage policy: %w", err)
+		}
+		if err == nil {
+			var previous StoragePolicy
+			if err := json.Unmarshal([]byte(row.Value), &previous); err != nil {
+				return fmt.Errorf("failed to unmarshal existing storage policy: %w", err)
+			}
+			updated.RequestBodyZstd = previous.RequestBodyZstd
+		}
+	}
+
+	jsonBytes, err := json.Marshal(&updated)
 	if err != nil {
 		return fmt.Errorf("failed to marshal storage policy: %w", err)
 	}
@@ -1120,6 +1226,12 @@ func (s *SystemService) RetryPolicyOrDefault(ctx context.Context) *RetryPolicy {
 // SetRetryPolicy sets the retry policy configuration.
 func (s *SystemService) SetRetryPolicy(ctx context.Context, policy *RetryPolicy) error {
 	normalizeRetryPolicy(policy)
+
+	rules, err := normalizeAutoDisableRules(policy.AutoDisableChannel.Rules, false)
+	if err != nil {
+		return xerrors.ValidationError(err.Error())
+	}
+	policy.AutoDisableChannel.Rules = rules
 
 	jsonBytes, err := json.Marshal(policy)
 	if err != nil {
@@ -1172,8 +1284,20 @@ func normalizeRetryPolicy(policy *RetryPolicy) {
 		policy.NonStreamResponseTimeoutSeconds = maxRetryResponseTimeoutSeconds
 	}
 
-	if policy.AutoDisableChannel.Statuses == nil {
-		policy.AutoDisableChannel.Statuses = []AutoDisableChannelStatus{}
+	if len(policy.AutoDisableChannel.Rules) == 0 && len(policy.AutoDisableChannel.Statuses) > 0 {
+		rules := make([]objects.APIKeyAutoDisableRule, 0, len(policy.AutoDisableChannel.Statuses))
+		for _, statusConfig := range policy.AutoDisableChannel.Statuses {
+			rules = append(rules, objects.APIKeyAutoDisableRule{
+				StatusCodes: []int{statusConfig.Status},
+				Times:       statusConfig.Times,
+				Action:      objects.APIKeyAutoDisableActionPermanent,
+			})
+		}
+		policy.AutoDisableChannel.Rules = rules
+	}
+	policy.AutoDisableChannel.Statuses = nil
+	if policy.AutoDisableChannel.Rules == nil {
+		policy.AutoDisableChannel.Rules = []objects.APIKeyAutoDisableRule{}
 	}
 
 	switch policy.UpstreamErrorPolicy.Mode {
@@ -1252,9 +1376,7 @@ func (s *SystemService) SetWebhookNotifierConfig(ctx context.Context, cfg *Webho
 
 // ModelSettings retrieves the model settings configuration.
 func (s *SystemService) ModelSettings(ctx context.Context) (*SystemModelSettings, error) {
-	value, err := authz.RunWithSystemBypass(ctx, "system-model-settings", func(bypassCtx context.Context) (string, error) {
-		return s.getSystemValue(bypassCtx, SystemKeyModelSettings)
-	})
+	value, err := s.getSystemValue(ctx, SystemKeyModelSettings)
 	if err != nil {
 		if ent.IsNotFound(err) {
 			return lo.ToPtr(defaultModelSettings), nil
@@ -1355,15 +1477,9 @@ func (s *SystemService) ChannelSetting(ctx context.Context) (*SystemChannelSetti
 }
 
 // ChannelTestPrompts retrieves the effective global prompts for channel tests.
-// Channel tests are authorized independently from system settings, so this read
-// uses the same restricted system bypass as other internal settings reads.
+// Channel tests are authorized independently from system settings; the read itself is a host read.
 func (s *SystemService) ChannelTestPrompts(ctx context.Context) (string, string, error) {
-	setting, err := authz.RunWithSystemBypass(ctx, "system-channel-test-prompts", func(bypassCtx context.Context) (*SystemChannelSettings, error) {
-		return s.ChannelSettingOrDefault(bypassCtx), nil
-	})
-	if err != nil {
-		return "", "", err
-	}
+	setting := s.ChannelSettingOrDefault(ctx)
 
 	return setting.TestSystemPrompt, setting.TestUserPrompt, nil
 }
@@ -1493,7 +1609,25 @@ func applySystemChannelSettingsPatch(setting *SystemChannelSettings, input Updat
 	}
 }
 
+// invalidateSystemValueCache drops the cached value and any recorded miss for key.
+//
+// GraphQL mutations run inside a transaction: until it commits, other requests still read the old
+// row (or no row) and may cache it again, so the entries are dropped once more after the commit.
+// Writers only delete entries, so concurrent writes, repeated writes to one key and rollbacks can
+// never leave an outdated value behind.
 func (s *SystemService) invalidateSystemValueCache(ctx context.Context, key string) {
+	s.dropSystemValueCache(ctx, key)
+
+	if ent.TxFromContext(ctx) != nil {
+		runAfterCommit(ctx, func(ctx context.Context) {
+			s.dropSystemValueCache(ctx, key)
+		})
+	}
+}
+
+func (s *SystemService) dropSystemValueCache(ctx context.Context, key string) {
+	s.missing.forget(key)
+
 	if err := s.Cache.Delete(ctx, "system:"+key); err != nil {
 		log.Warn(ctx, "failed to invalidate cache", log.String("key", key), log.Cause(err))
 	}
@@ -1833,57 +1967,81 @@ func (s *SystemService) SetInjectUsageCostEnabled(ctx context.Context, enabled b
 	return s.setSystemValue(ctx, SystemKeyInjectUsageCost, strValue)
 }
 
-// QuotaEnforcementSettings retrieves the quota enforcement settings.
-func (s *SystemService) QuotaEnforcementSettings(ctx context.Context) (*QuotaEnforcementSettings, error) {
-	value, err := s.getSystemValue(ctx, SystemKeyQuotaEnforcementSettings)
+// QuotaRoutingSettings retrieves quota routing settings, lazily mapping the legacy
+// quota enforcement setting when the new key is absent.
+func (s *SystemService) QuotaRoutingSettings(ctx context.Context) (*QuotaRoutingSettings, error) {
+	value, err := s.getSystemValue(ctx, SystemKeyQuotaRoutingSettings)
 	if err != nil {
-		if ent.IsNotFound(err) {
-			return lo.ToPtr(defaultQuotaEnforcementSettings), nil
+		if !ent.IsNotFound(err) {
+			return nil, fmt.Errorf("failed to get quota routing settings: %w", err)
 		}
 
-		return nil, fmt.Errorf("failed to get quota enforcement settings: %w", err)
+		legacyValue, legacyErr := s.getSystemValue(ctx, legacyQuotaEnforcementSettingsKey)
+		if legacyErr != nil {
+			if ent.IsNotFound(legacyErr) {
+				return lo.ToPtr(defaultQuotaRoutingSettings), nil
+			}
+			return nil, fmt.Errorf("failed to get legacy quota enforcement settings: %w", legacyErr)
+		}
+
+		var legacy legacyQuotaEnforcementSettings
+		if err := json.Unmarshal([]byte(legacyValue), &legacy); err != nil {
+			log.Warn(ctx, "failed to decode legacy quota enforcement settings, using defaults", log.Cause(err))
+			return lo.ToPtr(defaultQuotaRoutingSettings), nil
+		}
+
+		return lo.ToPtr(QuotaRoutingSettings{DefaultMode: quotaRoutingModeFromLegacy(legacy)}), nil
 	}
 
-	var settings QuotaEnforcementSettings
+	var settings QuotaRoutingSettings
 	if err := json.Unmarshal([]byte(value), &settings); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal quota enforcement settings: %w", err)
+		return nil, fmt.Errorf("failed to unmarshal quota routing settings: %w", err)
 	}
-
-	if settings.Mode == "" {
-		settings.Mode = defaultQuotaEnforcementSettings.Mode
+	if settings.DefaultMode == "" {
+		settings.DefaultMode = defaultQuotaRoutingSettings.DefaultMode
+	}
+	if !isQuotaRoutingMode(settings.DefaultMode) {
+		return nil, fmt.Errorf("invalid quota routing mode: %q", settings.DefaultMode)
 	}
 
 	return &settings, nil
 }
 
-// QuotaEnforcementSettingsOrDefault retrieves the quota enforcement settings or returns the default.
-func (s *SystemService) QuotaEnforcementSettingsOrDefault(ctx context.Context) *QuotaEnforcementSettings {
-	settings, err := s.QuotaEnforcementSettings(ctx)
+// QuotaRoutingSettingsOrDefault retrieves quota routing settings or returns the default.
+func (s *SystemService) QuotaRoutingSettingsOrDefault(ctx context.Context) QuotaRoutingSettings {
+	settings, err := s.QuotaRoutingSettings(ctx)
 	if err != nil {
-		log.Warn(ctx, "failed to get quota enforcement settings", log.Cause(err))
-
-		return lo.ToPtr(defaultQuotaEnforcementSettings)
+		log.Warn(ctx, "failed to get quota routing settings", log.Cause(err))
+		return defaultQuotaRoutingSettings
 	}
-
-	return settings
+	return *settings
 }
 
-// SetQuotaEnforcementSettings sets the quota enforcement settings.
-func (s *SystemService) SetQuotaEnforcementSettings(ctx context.Context, settings QuotaEnforcementSettings) error {
-	if settings.Mode == "" {
-		settings.Mode = defaultQuotaEnforcementSettings.Mode
+// SetQuotaRoutingSettings stores quota routing settings.
+func (s *SystemService) SetQuotaRoutingSettings(ctx context.Context, settings QuotaRoutingSettings) error {
+	if settings.DefaultMode == "" {
+		settings.DefaultMode = defaultQuotaRoutingSettings.DefaultMode
 	}
-
-	if settings.Mode != QuotaEnforcementModeExhaustedOnly && settings.Mode != QuotaEnforcementModeDePrioritize {
-		return fmt.Errorf("invalid quota enforcement mode: %q", settings.Mode)
+	if !isQuotaRoutingMode(settings.DefaultMode) {
+		return fmt.Errorf("invalid quota routing mode: %q", settings.DefaultMode)
 	}
 
 	jsonBytes, err := json.Marshal(settings)
 	if err != nil {
-		return fmt.Errorf("failed to marshal quota enforcement settings: %w", err)
+		return fmt.Errorf("failed to marshal quota routing settings: %w", err)
 	}
+	return s.setSystemValue(ctx, SystemKeyQuotaRoutingSettings, string(jsonBytes))
+}
 
-	return s.setSystemValue(ctx, SystemKeyQuotaEnforcementSettings, string(jsonBytes))
+func isQuotaRoutingMode(mode objects.QuotaRoutingMode) bool {
+	switch mode {
+	case objects.QuotaRoutingModeIgnoreQuota,
+		objects.QuotaRoutingModeRemoveOnExhausted,
+		objects.QuotaRoutingModeBackpressure:
+		return true
+	default:
+		return false
+	}
 }
 
 // SecuritySettings retrieves the security settings.

@@ -17,6 +17,7 @@ schema:
   - price.graphql
   - cost.graphql
   - analytics.graphql
+  - plugin.graphql
 
 omit_gqlgen_version_in_file_notice: true
 
@@ -72,6 +73,35 @@ converters:
 
 # This section declares type mapping between the GraphQL and Go type systems.
 models:
+  ModelCatalogFallbackReason:
+    model: github.com/looplj/axonhub/internal/server/biz.ModelCatalogFallbackReason
+  ReferencePriceField:
+    model: github.com/looplj/axonhub/internal/server/biz.ReferencePriceField
+  CatalogImportStatus:
+    model: github.com/looplj/axonhub/internal/server/biz.CatalogImportStatus
+  CatalogPriceAction:
+    model: github.com/looplj/axonhub/internal/server/biz.CatalogPriceAction
+  CatalogImportMemberInput:
+    model: github.com/looplj/axonhub/internal/server/biz.CatalogImportMember
+  CodexCatalogVersion:
+    model:
+      - github.com/looplj/axonhub/internal/server/biz.CodexCatalogVersion
+  ChannelRealtimeConfig:
+    model:
+      - github.com/looplj/axonhub/internal/objects.ChannelRealtimeConfig
+  ChannelRealtimeConfigInput:
+    model:
+      - github.com/looplj/axonhub/internal/objects.ChannelRealtimeConfig
+  ClaudeCodeSafeguardsSettings:
+    model: github.com/looplj/axonhub/internal/server/biz.ClaudeCodeSafeguardsSettings
+  ClaudeCodeSafeguardsConfig:
+    model: github.com/looplj/axonhub/internal/server/biz.ClaudeCodeSafeguardsConfig
+  UpdateClaudeCodeSafeguardsInput:
+    model: github.com/looplj/axonhub/internal/server/biz.ClaudeCodeSafeguardsConfig
+  CodexCompatibilitySettings:
+    model: github.com/looplj/axonhub/internal/server/biz.CodexCompatibilitySettings
+  UpdateCodexCompatibilitySettingsInput:
+    model: github.com/looplj/axonhub/internal/server/biz.CodexCompatibilitySettings
   # Defines the ID field as Go 'int'.
   ID:
     model:
@@ -148,6 +178,15 @@ models:
   APIKeyAutoDisableAction:
     model:
       - github.com/looplj/axonhub/internal/objects.APIKeyAutoDisableAction
+  APIKeyAutoDisableMode:
+    model:
+      - github.com/looplj/axonhub/internal/objects.APIKeyAutoDisableMode
+  ChannelScheduledDisable:
+    model:
+      - github.com/looplj/axonhub/internal/objects.ChannelScheduledDisable
+  ChannelScheduledDisableInput:
+    model:
+      - github.com/looplj/axonhub/internal/objects.ChannelScheduledDisable
   ChannelSettings:
     model:
       - github.com/looplj/axonhub/internal/objects.ChannelSettings
@@ -172,12 +211,27 @@ models:
   CommandCodeQuotaSettingsInput:
     model:
       - github.com/looplj/axonhub/internal/objects.CommandCodeQuotaSettings
+  OllamaQuotaSettings:
+    model:
+      - github.com/looplj/axonhub/internal/objects.OllamaQuotaSettings
+  OllamaQuotaSettingsInput:
+    model:
+      - github.com/looplj/axonhub/internal/objects.OllamaQuotaSettings
   ChannelRateLimit:
     model:
       - github.com/looplj/axonhub/internal/objects.ChannelRateLimit
   ChannelRateLimitInput:
     model:
       - github.com/looplj/axonhub/internal/objects.ChannelRateLimit
+  ChannelResponseTimeout:
+    model:
+      - github.com/looplj/axonhub/internal/objects.ChannelResponseTimeoutSettings
+  ChannelResponseTimeoutInput:
+    model:
+      - github.com/looplj/axonhub/internal/objects.ChannelResponseTimeoutSettings
+  ChannelResponseTimeoutMode:
+    model:
+      - github.com/looplj/axonhub/internal/objects.ChannelResponseTimeoutMode
   ChannelCredentials:
     model:
       - github.com/looplj/axonhub/internal/objects.ChannelCredentials
@@ -193,21 +247,42 @@ models:
   BulkCreateChannelsInput:
     model:
       - github.com/looplj/axonhub/internal/server/biz.BulkCreateChannelsInput
+  BulkUpdateChannelAutoDisableInput:
+    model:
+      - github.com/looplj/axonhub/internal/server/biz.BulkUpdateChannelAutoDisableInput
+  BulkAutoDisableAction:
+    model:
+      - github.com/looplj/axonhub/internal/server/biz.BulkAutoDisableAction
   SaveChannelEndpointsInput:
     model:
       - github.com/looplj/axonhub/internal/server/biz.SaveChannelEndpointsInput
+  DetectChannelEndpointsInput:
+    model:
+      - github.com/looplj/axonhub/internal/server/biz.DetectChannelEndpointsInput
+  DetectedChannelEndpoint:
+    model:
+      - github.com/looplj/axonhub/internal/server/biz.DetectedChannelEndpoint
+  DetectChannelEndpointsPayload:
+    model:
+      - github.com/looplj/axonhub/internal/server/biz.DetectChannelEndpointsPayload
   QueryChannelInput:
     model:
       - github.com/looplj/axonhub/internal/server/biz.QueryChannelsInput
+  QueryRequestInput:
+    model:
+      - github.com/looplj/axonhub/internal/server/biz.QueryRequestsInput
   StoragePolicy:
     model:
       - github.com/looplj/axonhub/internal/server/biz.StoragePolicy
+    fields:
+      requestBodyZstd:
+        resolver: true
   CleanupOption:
     model:
       - github.com/looplj/axonhub/internal/server/biz.CleanupOption
   UpdateStoragePolicyInput:
     model:
-      - github.com/looplj/axonhub/internal/server/biz.StoragePolicy
+      - github.com/looplj/axonhub/internal/server/biz.UpdateStoragePolicyInput
   CleanupOptionInput:
     model:
       - github.com/looplj/axonhub/internal/server/biz.CleanupOption
@@ -238,15 +313,9 @@ models:
   AutoDisableChannel:
     model:
       - github.com/looplj/axonhub/internal/server/biz.AutoDisableChannel
-  AutoDisableChannelStatus:
-    model:
-      - github.com/looplj/axonhub/internal/server/biz.AutoDisableChannelStatus
   AutoDisableChannelInput:
     model:
       - github.com/looplj/axonhub/internal/server/biz.AutoDisableChannel
-  AutoDisableChannelStatusInput:
-    model:
-      - github.com/looplj/axonhub/internal/server/biz.AutoDisableChannelStatus
   UpstreamErrorPolicy:
     model:
       - github.com/looplj/axonhub/internal/server/biz.UpstreamErrorPolicy
@@ -328,6 +397,12 @@ models:
   GCPCredentialInput:
     model:
       - github.com/looplj/axonhub/internal/objects.GCPCredential
+  VertexAPIKey:
+    model:
+      - github.com/looplj/axonhub/internal/objects.VertexAPIKey
+  VertexAPIKeyInput:
+    model:
+      - github.com/looplj/axonhub/internal/objects.VertexAPIKey
   ModelIdentify:
     model:
       - github.com/looplj/axonhub/internal/server/biz.ModelIdentify
@@ -658,6 +733,9 @@ models:
   UpdateSystemChannelSettingsInput:
     model:
       - github.com/looplj/axonhub/internal/server/biz.UpdateSystemChannelSettings
+  UpdateChannelSettingsInput:
+    model:
+      - github.com/looplj/axonhub/internal/server/biz.UpdateChannelSettingsInput
   SystemGeneralSettings:
     model:
       - github.com/looplj/axonhub/internal/server/biz.SystemGeneralSettings
@@ -703,9 +781,15 @@ models:
   AutoSyncFrequency:
     model:
       - github.com/looplj/axonhub/internal/server/biz.AutoSyncFrequency
-  QuotaEnforcementMode:
+  QuotaRoutingMode:
     model:
-      - github.com/looplj/axonhub/internal/server/biz.QuotaEnforcementMode
+      - github.com/looplj/axonhub/internal/objects.QuotaRoutingMode
+  QuotaRoutingSettings:
+    model:
+      - github.com/looplj/axonhub/internal/server/biz.QuotaRoutingSettings
+  ChannelQuotaRoutingMode:
+    model:
+      - github.com/looplj/axonhub/internal/objects.QuotaRoutingMode
   TraceStickyMode:
     model:
       - github.com/looplj/axonhub/internal/server/biz.TraceStickyMode
@@ -763,3 +847,61 @@ models:
   DeleteDisabledAPIKeysPayload:
     model:
       - github.com/looplj/axonhub/internal/server/biz.DeleteDisabledAPIKeysResult
+  # Plugin is not ent.Plugin. The DTO has no package bytes.
+  Plugin:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.InstalledPlugin
+  PluginManifestHooks:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.ManifestHooks
+  PluginManifestRequestHook:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.ManifestRequestHook
+  PluginManifestAttemptHook:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.ManifestAttemptHook
+  PluginConfigField:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.ConfigField
+  PluginRuntimeStatus:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.RuntimeStatusView
+  PluginUpgradePreview:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.UpgradePreview
+  PluginInstallResult:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.InstallView
+  PluginMarketEntry:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.MarketEntry
+  PluginKVPage:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.KVPage
+  PluginKVEntry:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.KVEntry
+  PluginUIPage:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.UIPage
+  PluginUIBadge:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.UIBadge
+  PluginUIBadgeTone:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.UIBadgeTone
+  ModelCatalogOffersPage:
+    model:
+      - github.com/looplj/axonhub/internal/server/biz.ModelCatalogOffersPage
+  PluginUIAction:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.UIAction
+  PluginUIActionEffect:
+    model:
+      - github.com/looplj/axonhub/internal/objects.PluginUIActionEffect
+  PluginUIEntries:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.UIEntries
+  PluginUISession:
+    model:
+      - github.com/looplj/axonhub/internal/server/plugin.UISession

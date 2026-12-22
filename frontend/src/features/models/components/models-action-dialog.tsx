@@ -6,11 +6,12 @@ import { toc } from '@lobehub/icons';
 import { CalendarIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/utils';
+import { parseCalendarDate } from '@/utils/date-only';
 import { formatNumber } from '@/utils/format-number';
 import { Button } from '@/components/ui/button';
 import { Calendar } from '@/components/ui/calendar';
 import { Checkbox } from '@/components/ui/checkbox';
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -22,14 +23,16 @@ import { useModels } from '../context/models-context';
 import { DEVELOPER_IDS, DEVELOPER_ICONS } from '../data/constants';
 import { useCreateModel, useUpdateModel } from '../data/models';
 import { useDevelopersData } from '../data/providers';
+import { isSuggestedModel, withMiniMaxFlash } from '../data/model-suggestions';
 import { type Provider, type ProviderModel, resolveVision } from '../data/providers.schema';
+import { REASONING_EFFORTS, deriveReasoningEfforts } from '../data/reasoning-efforts';
 import {
   CreateModelInput,
   createModelInputSchema,
   UpdateModelInput,
-  ModelCard,
   ModelType,
   modelTypeSchema,
+  referencePriceFields,
   normalizeModelRoutingPolicyValue,
   updateModelInputSchema,
 } from '../data/schema';
@@ -48,7 +51,6 @@ export function ModelsActionDialog() {
   const [developerSearchValue, setDeveloperSearchValue] = useState<string>('');
   const [modelIdInput, setModelIdInput] = useState<string>('');
   const [modelIdSearchValue, setModelIdSearchValue] = useState<string>('');
-  const [_selectedModelCard, setSelectedModelCard] = useState<ModelCard>({});
 
   // 用于解决 Dialog 内 Popover 无法滚动的问题
   const [dialogContent, setDialogContent] = useState<HTMLDivElement | null>(null);
@@ -63,7 +65,7 @@ export function ModelsActionDialog() {
       .map(([key, provider]: [string, Provider]) => ({
         id: key,
         name: provider.display_name || provider.name,
-        models: provider.models || [],
+        models: withMiniMaxFlash(provider.models || [], key),
       }));
   }, [developersData]);
 
@@ -89,10 +91,12 @@ export function ModelsActionDialog() {
   }, [getDeveloperLabel]);
 
   const modelIdOptions = useMemo(() => {
-    return selectedProviderModels.map((m: ProviderModel) => ({
-      value: m.id,
-      label: m.id,
-    }));
+    return selectedProviderModels
+      .filter((model) => isSuggestedModel(model.id))
+      .map((m: ProviderModel) => ({
+        value: m.id,
+        label: m.id,
+      }));
   }, [selectedProviderModels]);
 
   const iconOptions = useMemo(() => {
@@ -126,6 +130,13 @@ export function ModelsActionDialog() {
 
   useEffect(() => {
     if (isEdit && currentRow) {
+      const modelCard: CreateModelInput['modelCard'] = { ...currentRow.modelCard };
+      if (modelCard.cost && currentRow.missingReferencePrices?.length) {
+        modelCard.cost = { ...modelCard.cost };
+        for (const field of referencePriceFields) {
+          if (currentRow.missingReferencePrices.includes(field)) delete modelCard.cost[field];
+        }
+      }
       form.reset({
         developer: currentRow.developer,
         modelID: currentRow.modelID,
@@ -133,7 +144,7 @@ export function ModelsActionDialog() {
         name: currentRow.name,
         icon: currentRow.icon,
         group: currentRow.group,
-        modelCard: currentRow.modelCard,
+        modelCard,
         settings: {
           ...currentRow.settings,
           associations: currentRow.settings?.associations ?? [],
@@ -145,7 +156,6 @@ export function ModelsActionDialog() {
       setSelectedProvider(currentRow.developer);
       setModelIdInput(currentRow.modelID);
       setModelIdSearchValue(currentRow.modelID);
-      setSelectedModelCard(currentRow.modelCard || {});
     } else if (!isEdit) {
       form.reset({
         developer: '',
@@ -162,7 +172,6 @@ export function ModelsActionDialog() {
       setDeveloperSearchValue('');
       setModelIdInput('');
       setModelIdSearchValue('');
-      setSelectedModelCard({});
     }
   }, [isEdit, currentRow, form, isOpen]);
 
@@ -186,7 +195,6 @@ export function ModelsActionDialog() {
         form.setValue('name', '');
         form.setValue('group', '');
         form.setValue('modelCard', {});
-        setSelectedModelCard({});
       }
     },
     [form, getDeveloperLabel, isEdit]
@@ -219,11 +227,12 @@ export function ModelsActionDialog() {
         if (normalizedType && modelTypeSchema.safeParse(normalizedType).success) {
           form.setValue('type', normalizedType as ModelType);
         }
-        const modelCard: ModelCard = {
+        const modelCard: CreateModelInput['modelCard'] = {
           reasoning: {
             supported: selectedModel.reasoning?.supported || false,
             default: selectedModel.reasoning?.default || false,
           },
+          reasoningEfforts: deriveReasoningEfforts(selectedModel.reasoning_options),
           toolCall: selectedModel.tool_call,
           temperature: selectedModel.temperature,
           modalities: {
@@ -232,8 +241,8 @@ export function ModelsActionDialog() {
           },
           vision: resolveVision(selectedModel),
           cost: {
-            input: selectedModel.cost?.input || 0,
-            output: selectedModel.cost?.output || 0,
+            input: selectedModel.cost?.input,
+            output: selectedModel.cost?.output,
             cacheRead: selectedModel.cost?.cache_read,
             cacheWrite: selectedModel.cost?.cache_write,
           },
@@ -246,10 +255,6 @@ export function ModelsActionDialog() {
           lastUpdated: selectedModel.last_updated,
         };
         form.setValue('modelCard', modelCard);
-        setSelectedModelCard(modelCard);
-      } else {
-        const currentModelCard = form.getValues('modelCard');
-        setSelectedModelCard(currentModelCard || {});
       }
     },
     [selectedProviderModels, selectedProvider, form, isEdit]
@@ -269,7 +274,11 @@ export function ModelsActionDialog() {
           settings: data.settings,
           remark: data.remark,
         };
-        await updateModel.mutateAsync({ id: currentRow.id, input: updateData });
+        const editedPrices = referencePriceFields.filter((field) => {
+          const original = currentRow.missingReferencePrices?.includes(field) ? undefined : currentRow.modelCard.cost?.[field];
+          return data.modelCard.cost?.[field] !== original;
+        }).map((field) => ({ field, missing: data.modelCard.cost?.[field] == null }));
+        await updateModel.mutateAsync({ id: currentRow.id, input: updateData, editedPrices, expectedVersion: currentRow.editVersion });
       } else {
         await createModel.mutateAsync(data);
       }
@@ -286,7 +295,6 @@ export function ModelsActionDialog() {
     setDeveloperSearchValue('');
     setModelIdInput('');
     setModelIdSearchValue('');
-    setSelectedModelCard({});
   }, [form, setOpen]);
 
   return (
@@ -530,6 +538,38 @@ export function ModelsActionDialog() {
                   </div>
 
                   <div className='space-y-2'>
+                    <FormLabel>{t('models.modelCard.reasoningEfforts')}</FormLabel>
+                    <FormField
+                      control={form.control}
+                      name='modelCard.reasoningEfforts'
+                      render={({ field }) => (
+                        <FormItem>
+                          <div className='grid grid-cols-2 gap-2'>
+                            {REASONING_EFFORTS.map((effort) => (
+                              <FormItem key={effort} className='flex items-center space-y-0 space-x-2'>
+                                <FormControl>
+                                  <Checkbox
+                                    checked={field.value?.includes(effort) || false}
+                                    onCheckedChange={(checked) => {
+                                      const current = field.value || [];
+                                      const next = checked
+                                        ? [...current, effort]
+                                        : current.filter((value) => value !== effort);
+                                      // Clearing every level means "unknown", not "no levels".
+                                      field.onChange(next.length ? next : null);
+                                    }}
+                                  />
+                                </FormControl>
+                                <FormLabel className='font-normal'>{effort}</FormLabel>
+                              </FormItem>
+                            ))}
+                          </div>
+                        </FormItem>
+                      )}
+                    />
+                  </div>
+
+                  <div className='space-y-2'>
                     <FormLabel>{t('models.modelCard.modalities')}</FormLabel>
                     <div className='grid grid-cols-2 gap-4'>
                       <FormField
@@ -605,86 +645,29 @@ export function ModelsActionDialog() {
                     <FormLabel>{t('models.modelCard.cost')} ($/M tokens)</FormLabel>
                     <p className='text-xs text-muted-foreground'>{t('models.modelCard.costHint')}</p>
                     <div className='grid grid-cols-2 gap-2'>
-                      <FormField
-                        control={form.control}
-                        name='modelCard.cost.input'
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel className='text-xs'>{t('models.modelCard.input')}</FormLabel>
-                            <FormControl>
-                              <Input
-                                type='number'
-                                step='0.01'
-                                {...field}
-                                value={field.value ?? ''}
-                                onChange={(e) => field.onChange(e.target.value ? Number(e.target.value) : undefined)}
-                                placeholder='0'
-                              />
-                            </FormControl>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-                      <FormField
-                        control={form.control}
-                        name='modelCard.cost.output'
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel className='text-xs'>{t('models.modelCard.output')}</FormLabel>
-                            <FormControl>
-                              <Input
-                                type='number'
-                                step='0.01'
-                                {...field}
-                                value={field.value ?? ''}
-                                onChange={(e) => field.onChange(e.target.value ? Number(e.target.value) : undefined)}
-                                placeholder='0'
-                              />
-                            </FormControl>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-                      <FormField
-                        control={form.control}
-                        name='modelCard.cost.cacheRead'
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel className='text-xs'>{t('models.modelCard.cacheRead')}</FormLabel>
-                            <FormControl>
-                              <Input
-                                type='number'
-                                step='0.01'
-                                {...field}
-                                value={field.value ?? ''}
-                                onChange={(e) => field.onChange(e.target.value ? Number(e.target.value) : undefined)}
-                                placeholder='0'
-                              />
-                            </FormControl>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-                      <FormField
-                        control={form.control}
-                        name='modelCard.cost.cacheWrite'
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel className='text-xs'>{t('models.modelCard.cacheWrite')}</FormLabel>
-                            <FormControl>
-                              <Input
-                                type='number'
-                                step='0.01'
-                                {...field}
-                                value={field.value ?? ''}
-                                onChange={(e) => field.onChange(e.target.value ? Number(e.target.value) : undefined)}
-                                placeholder='0'
-                              />
-                            </FormControl>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
+                      {referencePriceFields.map((priceField) => (
+                        <FormField
+                          key={priceField}
+                          control={form.control}
+                          name={`modelCard.cost.${priceField}`}
+                          render={({ field }) => (
+                            <FormItem>
+                              <FormLabel className='text-xs'>{t(`models.modelCard.${priceField}`)}</FormLabel>
+                              <FormControl>
+                                <Input
+                                  type='number'
+                                  step='any'
+                                  {...field}
+                                  value={field.value ?? ''}
+                                  onChange={(e) => field.onChange(e.target.value ? Number(e.target.value) : undefined)}
+                                  placeholder='—'
+                                />
+                              </FormControl>
+                              <FormMessage />
+                            </FormItem>
+                          )}
+                        />
+                      ))}
                     </div>
                   </div>
 
@@ -762,11 +745,7 @@ export function ModelsActionDialog() {
                                     variant='outline'
                                     className={cn('w-full pl-3 text-left font-normal', !field.value && 'text-muted-foreground')}
                                   >
-                                    {field.value ? (
-                                      format(new Date(field.value.length === 7 ? `${field.value}-01` : field.value), 'yyyy-MM-dd')
-                                    ) : (
-                                      <span>Pick a date</span>
-                                    )}
+                                    {field.value ? format(parseCalendarDate(field.value), 'yyyy-MM-dd') : <span>Pick a date</span>}
                                     <CalendarIcon className='ml-auto h-4 w-4 opacity-50' />
                                   </Button>
                                 </FormControl>
@@ -774,9 +753,7 @@ export function ModelsActionDialog() {
                               <PopoverContent className='w-auto p-0' align='start'>
                                 <Calendar
                                   mode='single'
-                                  selected={
-                                    field.value ? new Date(field.value.length === 7 ? `${field.value}-01` : field.value) : undefined
-                                  }
+                                  selected={field.value ? parseCalendarDate(field.value) : undefined}
                                   onSelect={(date) => field.onChange(date ? format(date, 'yyyy-MM-dd') : undefined)}
                                   initialFocus
                                 />
@@ -799,7 +776,7 @@ export function ModelsActionDialog() {
                                     variant='outline'
                                     className={cn('w-full pl-3 text-left font-normal', !field.value && 'text-muted-foreground')}
                                   >
-                                    {field.value ? format(new Date(field.value), 'yyyy-MM-dd') : <span>Pick a date</span>}
+                                    {field.value ? format(parseCalendarDate(field.value), 'yyyy-MM-dd') : <span>Pick a date</span>}
                                     <CalendarIcon className='ml-auto h-4 w-4 opacity-50' />
                                   </Button>
                                 </FormControl>
@@ -807,7 +784,7 @@ export function ModelsActionDialog() {
                               <PopoverContent className='w-auto p-0' align='start'>
                                 <Calendar
                                   mode='single'
-                                  selected={field.value ? new Date(field.value) : undefined}
+                                  selected={field.value ? parseCalendarDate(field.value) : undefined}
                                   onSelect={(date) => field.onChange(date ? format(date, 'yyyy-MM-dd') : undefined)}
                                   initialFocus
                                 />
@@ -830,7 +807,7 @@ export function ModelsActionDialog() {
                                     variant='outline'
                                     className={cn('w-full pl-3 text-left font-normal', !field.value && 'text-muted-foreground')}
                                   >
-                                    {field.value ? format(new Date(field.value), 'yyyy-MM-dd') : <span>Pick a date</span>}
+                                    {field.value ? format(parseCalendarDate(field.value), 'yyyy-MM-dd') : <span>Pick a date</span>}
                                     <CalendarIcon className='ml-auto h-4 w-4 opacity-50' />
                                   </Button>
                                 </FormControl>
@@ -838,7 +815,7 @@ export function ModelsActionDialog() {
                               <PopoverContent className='w-auto p-0' align='start'>
                                 <Calendar
                                   mode='single'
-                                  selected={field.value ? new Date(field.value) : undefined}
+                                  selected={field.value ? parseCalendarDate(field.value) : undefined}
                                   onSelect={(date) => field.onChange(date ? format(date, 'yyyy-MM-dd') : undefined)}
                                   initialFocus
                                 />
@@ -854,14 +831,14 @@ export function ModelsActionDialog() {
               </div>
             </div>
 
-            <div className='flex flex-shrink-0 justify-end gap-2 border-t pt-4'>
+            <DialogFooter pinned divided>
               <Button type='button' variant='outline' onClick={handleClose}>
                 {t('common.buttons.cancel')}
               </Button>
               <Button type='submit' disabled={createModel.isPending || updateModel.isPending}>
                 {isEdit ? t('common.buttons.save') : t('common.buttons.create')}
               </Button>
-            </div>
+            </DialogFooter>
           </form>
         </Form>
       </DialogContent>

@@ -34,6 +34,7 @@ type Request struct {
 	// Request tracking
 	RequestID string `json:"request_id"`
 	ClientIP  string `json:"client_ip"`
+	UserAgent string `json:"user_agent"`
 
 	// RequestType is the type of the request, ref to llm.RequestType.
 	// For example, "chat", "image", "embedding", etc.
@@ -42,6 +43,9 @@ type Request struct {
 
 	// APIFormat is the format of the API response,ref to llm.APIFormat.
 	APIFormat string `json:"api_format"`
+
+	// StreamDecoder overrides Content-Type based decoding for this outbound request.
+	StreamDecoder StreamDecoderFactory `json:"-"`
 
 	// Raw HTTP request for advanced use cases
 	RawRequest *http.Request `json:"-"`
@@ -56,6 +60,20 @@ type Request struct {
 	// SkipInboundQueryMerge when set to true, prevents query parameters from the original
 	// inbound request from being merged into this request during MergeInboundRequest.
 	SkipInboundQueryMerge bool `json:"-"`
+
+	// SkipInboundHeaderFilter when non-nil, prevents matching inbound headers
+	// (passed in http.CanonicalHeaderKey form) from being merged during
+	// MergeInboundRequest, avoiding in-place mutation of shared inbound headers
+	// across retries and channel switches.
+	SkipInboundHeaderFilter func(canonicalKey string) bool `json:"-"`
+
+	OnResponseHeaders func(context.Context, http.Header) `json:"-"`
+}
+
+func (r *Request) ObserveResponseHeaders(ctx context.Context, headers http.Header) {
+	if r != nil && r.OnResponseHeaders != nil {
+		r.OnResponseHeaders(ctx, headers.Clone())
+	}
 }
 
 // AuthConfig represents authentication configuration.
@@ -104,13 +122,17 @@ type Response struct {
 }
 
 type StreamEvent struct {
-	LastEventID string `json:"last_event_id,omitempty"`
-	Type        string `json:"type"`
-	Data        []byte `json:"data"`
+	LastEventID                string `json:"last_event_id,omitempty"`
+	Type                       string `json:"type"`
+	Data                       []byte `json:"data"`
+	CleanEOFCompletionEvidence bool   `json:"-"`
 	// Size optionally carries the byte size of a binary chunk that was elided
 	// from Data for persistence (e.g. raw TTS audio chunks). It lets stream
 	// aggregators report total bytes without retaining the audio payload.
 	Size int `json:"size,omitempty"`
+	// Headers is populated only on the first event by HTTP stream executors.
+	// It carries transport metadata such as Codex turn-state headers.
+	Headers http.Header `json:"-"`
 }
 
 // IsBinaryAudioChunk reports whether the event carries a raw binary audio payload

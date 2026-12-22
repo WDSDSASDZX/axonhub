@@ -1,12 +1,14 @@
 package responses
 
 import (
+	"bytes"
 	"encoding/json"
 
 	"github.com/looplj/axonhub/llm"
 )
 
 var rawCreateRequestFields = []string{
+	"client_metadata",
 	"context_management",
 	"conversation",
 	"moderation",
@@ -32,15 +34,16 @@ func attachOpenAIResponsesRequestExtensions(chatReq *llm.Request, req *Request, 
 		reasoningContext = req.Reasoning.Context
 	}
 	requestExt := &llm.OpenAIResponsesRequestExtensions{
-		ReasoningContext: reasoningContext,
-		RawFields:        selectRawRequestFields(raw.Fields, rawCreateRequestFields),
-		RawTools:         buildRawOnlyToolFragments(req.Tools, raw.Tools),
-		ToolSignatures:   buildRepresentedToolSignatures(req.Tools),
-		RawToolChoice:    rawUnsupportedToolChoice(req.ToolChoice, raw.ToolChoice),
-		RawInputItems:    buildRawOnlyInputFragments(req.Input, raw.InputItems),
+		ReasoningContext:        reasoningContext,
+		RawFields:               selectRawRequestFields(raw.Fields, rawCreateRequestFields),
+		RawTools:                buildRawOnlyToolFragments(req.Tools, raw.Tools),
+		ToolSignatures:          buildRepresentedToolSignatures(req.Tools),
+		RawToolChoice:           rawUnsupportedToolChoice(req.ToolChoice, raw.ToolChoice),
+		RawInputItems:           buildRawOnlyInputFragments(req.Input, raw.InputItems),
+		OmittedInputItemIndices: buildOmittedInputItemIndices(req.Input),
 	}
 
-	if requestExt.ReasoningContext == "" && len(requestExt.RawFields) == 0 && len(requestExt.RawTools) == 0 && len(requestExt.RawToolChoice) == 0 && len(requestExt.RawInputItems) == 0 {
+	if requestExt.ReasoningContext == "" && len(requestExt.RawFields) == 0 && len(requestExt.RawTools) == 0 && len(requestExt.RawToolChoice) == 0 && len(requestExt.RawInputItems) == 0 && len(requestExt.OmittedInputItemIndices) == 0 {
 		return
 	}
 
@@ -144,13 +147,14 @@ func buildRepresentedToolSignatures(tools []Tool) []string {
 	signatures := make([]string, 0, len(tools))
 	for _, tool := range tools {
 		if tool.Type == "namespace" {
+			represented := Tool{Type: "namespace", Name: tool.Name}
 			for _, subTool := range tool.Tools {
 				if subTool.Type == "function" {
-					signatures = append(signatures, responseToolSignature(Tool{
-						Type: "function",
-						Name: namespaceFunctionName(tool.Name, subTool.Name),
-					}))
+					represented.Tools = append(represented.Tools, subTool)
 				}
+			}
+			if len(represented.Tools) > 0 {
+				signatures = append(signatures, responseToolSignature(represented))
 			}
 			continue
 		}
@@ -191,14 +195,14 @@ func representedNamespaceToolCount(tool Tool) int {
 		return 0
 	}
 
-	count := 0
+	// A namespace is now represented by one grouped Responses tool.
 	for _, subTool := range tool.Tools {
 		if subTool.Type == "function" {
-			count++
+			return 1
 		}
 	}
 
-	return count
+	return 0
 }
 
 func isStructurallyRepresentedToolType(toolType string) bool {
@@ -212,6 +216,13 @@ func isStructurallyRepresentedToolType(toolType string) bool {
 
 func responseToolSignature(tool Tool) string {
 	switch tool.Type {
+	case "namespace":
+		names := []string{tool.Name}
+		for _, subTool := range tool.Tools {
+			names = append(names, subTool.Type, subTool.Name)
+		}
+		encoded, _ := json.Marshal(names)
+		return "namespace:" + string(encoded)
 	case "function", "custom":
 		return tool.Type + ":" + tool.Name
 	default:
@@ -255,6 +266,24 @@ func buildRawOnlyInputFragments(input Input, rawItems []json.RawMessage) []llm.O
 	return fragments
 }
 
+func buildOmittedInputItemIndices(input Input) []int {
+	if len(input.Items) == 0 {
+		return nil
+	}
+
+	omitted := make([]int, 0)
+	for i, item := range input.Items {
+		if item.Type == "reasoning" && item.EncryptedContent == nil {
+			omitted = append(omitted, i)
+		}
+	}
+
+	return omitted
+}
+
+// isStructurallyRepresentedInputItem reports whether an input item type is
+// rebuilt from the unified request. Types that are not rebuilt are replayed
+// verbatim from the raw body; see buildRawOnlyInputFragments.
 func isStructurallyRepresentedInputItem(itemType string) bool {
 	switch itemType {
 	case "", "message", "input_text", "input_image", "function_call", "function_call_output",
@@ -274,15 +303,33 @@ func openAIResponsesRequestExtensions(llmReq *llm.Request) *llm.OpenAIResponsesR
 	return requestExt
 }
 
+// marshalRequestPayload marshals the unified request and replays the raw fields,
+// tools and input items the caller sent so they survive the round trip.
 func marshalRequestPayload(payload Request, llmReq *llm.Request) ([]byte, error) {
+	requestExt := openAIResponsesRequestExtensions(llmReq)
+	if requestExt == nil {
+		if len(payload.Tools) == 0 {
+			// Providers reject tool_choice when no tools are sent; omitting it
+			// is equivalent to the default "auto".
+			payload.ToolChoice = nil
+		}
+
+		if payload.Input.Reminder != nil {
+			// No raw-only items to merge with, so the reminder is prepended
+			// right away. marshalRequestPayload and mergeRawOnlyInputItems
+			// rely on the invariant that a reminder is only ever carried on
+			// an Input whose Items are the pre-reminder structured items.
+			reminder := *payload.Input.Reminder
+			payload.Input.Reminder = nil
+			payload.Input.Items = append([]Item{reminder}, payload.Input.Items...)
+		}
+
+		return json.Marshal(payload)
+	}
+
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
-	}
-
-	requestExt := openAIResponsesRequestExtensions(llmReq)
-	if requestExt == nil {
-		return body, nil
 	}
 
 	var obj map[string]json.RawMessage
@@ -299,11 +346,21 @@ func marshalRequestPayload(payload Request, llmReq *llm.Request) ([]byte, error)
 		obj["tools"] = toolsRaw
 	}
 
-	if len(requestExt.RawToolChoice) > 0 && rawToolChoiceMatchesCurrentTools(requestExt.RawToolChoice, payload.ToolChoice) {
+	if !hasNonEmptyTools(obj["tools"]) {
+		// Providers reject tool_choice when no tools are sent (Responses Lite
+		// requests carry their tools inside the input instead). Omitting it is
+		// equivalent to the default "auto", so drop it. This runs after raw
+		// tools are restored, so requests that keep tools keep their choice.
+		delete(obj, "tool_choice")
+	} else if len(requestExt.RawToolChoice) > 0 &&
+		rawToolChoiceMatchesCurrentTools(requestExt.RawToolChoice, payload.ToolChoice) {
 		obj["tool_choice"] = cloneRaw(requestExt.RawToolChoice)
 	}
 
-	if input, ok := mergeRawOnlyInputItems(obj["input"], requestExt); ok {
+	// The json_object reminder is synthetic: mergeRawOnlyInputItems interleaves
+	// the raw-only fragments by their ORIGINAL indices, so it must be applied
+	// after the merge, not to the structured items the cursor walks.
+	if input, ok := mergeRawOnlyInputItems(obj["input"], requestExt, payload.Input.Reminder); ok {
 		inputRaw, err := json.Marshal(input)
 		if err != nil {
 			return nil, err
@@ -333,7 +390,7 @@ func marshalCompactRequestPayload(payload CompactAPIRequest, llmReq *llm.Request
 	}
 
 	requestExt := openAIResponsesRequestExtensions(llmReq)
-	if requestExt == nil || len(requestExt.RawFields) == 0 {
+	if requestExt == nil {
 		return body, nil
 	}
 
@@ -342,14 +399,32 @@ func marshalCompactRequestPayload(payload CompactAPIRequest, llmReq *llm.Request
 		return nil, err
 	}
 	mergeRawRequestFields(obj, requestExt)
+	if input, ok := mergeRawOnlyInputItems(obj["input"], requestExt, nil); ok {
+		inputRaw, err := json.Marshal(input)
+		if err != nil {
+			return nil, err
+		}
+		obj["input"] = inputRaw
+	}
 
 	return json.Marshal(obj)
 }
 
-func mergeRawOnlyInputItems(structuredRaw json.RawMessage, requestExt *llm.OpenAIResponsesRequestExtensions) ([]json.RawMessage, bool) {
-	if requestExt == nil || len(requestExt.RawInputItems) == 0 {
+// mergeRawOnlyInputItems rebuilds the outgoing `input` array from the merged
+// request: items rebuilt from messages and raw items that had no representation
+// are interleaved back into the positions they were sent in. reminder is the
+// synthetic json_object reminder, if any; it is prepended to the MERGED result
+// because a fragment's OriginalIndex addresses the items that existed when the
+// request was received, before the reminder was added. Prepending after the
+// merge keeps the reminder at index 0 on every turn (pooled WebSocket prefix
+// matching) without shifting the slots the cursor assigns to raw fragments.
+func mergeRawOnlyInputItems(structuredRaw json.RawMessage, requestExt *llm.OpenAIResponsesRequestExtensions, reminder *Item) ([]json.RawMessage, bool) {
+	if requestExt == nil ||
+		(len(requestExt.RawInputItems) == 0 && len(requestExt.OmittedInputItemIndices) == 0 && reminder == nil) {
 		return nil, false
 	}
+
+	fragments := requestExt.RawInputItems
 
 	var structuredItems []json.RawMessage
 	if len(structuredRaw) > 0 {
@@ -358,24 +433,44 @@ func mergeRawOnlyInputItems(structuredRaw json.RawMessage, requestExt *llm.OpenA
 		}
 	}
 
-	total := len(structuredItems) + len(requestExt.RawInputItems)
-	items := make([]json.RawMessage, 0, total)
+	maxOriginalIndex := len(structuredItems) + len(fragments) + len(requestExt.OmittedInputItemIndices) - 1
+	for _, fragment := range fragments {
+		if fragment.OriginalIndex > maxOriginalIndex {
+			maxOriginalIndex = fragment.OriginalIndex
+		}
+	}
+	for _, index := range requestExt.OmittedInputItemIndices {
+		if index < 0 {
+			return nil, false
+		}
+		if index > maxOriginalIndex {
+			maxOriginalIndex = index
+		}
+	}
+	items := make([]json.RawMessage, 0, len(structuredItems)+len(fragments))
 	structuredIndex := 0
-	rawByIndex := make(map[int]json.RawMessage, len(requestExt.RawInputItems))
-	for _, fragment := range requestExt.RawInputItems {
+	rawByIndex := make(map[int]json.RawMessage, len(fragments))
+	omittedByIndex := make(map[int]struct{}, len(requestExt.OmittedInputItemIndices))
+	for _, fragment := range fragments {
 		if len(fragment.Raw) == 0 || fragment.OriginalIndex < 0 {
 			return nil, false
 		}
 		rawByIndex[fragment.OriginalIndex] = cloneRaw(fragment.Raw)
 	}
+	for _, index := range requestExt.OmittedInputItemIndices {
+		omittedByIndex[index] = struct{}{}
+	}
 
-	for i := 0; i < total; i++ {
+	for i := 0; i <= maxOriginalIndex; i++ {
+		if _, omitted := omittedByIndex[i]; omitted {
+			continue
+		}
 		if raw, ok := rawByIndex[i]; ok {
 			items = append(items, raw)
 			continue
 		}
 		if structuredIndex >= len(structuredItems) {
-			return nil, false
+			continue
 		}
 		items = append(items, cloneRaw(structuredItems[structuredIndex]))
 		structuredIndex++
@@ -383,6 +478,14 @@ func mergeRawOnlyInputItems(structuredRaw json.RawMessage, requestExt *llm.OpenA
 
 	if structuredIndex != len(structuredItems) {
 		return nil, false
+	}
+
+	if reminder != nil {
+		reminderRaw, err := json.Marshal(reminder)
+		if err != nil {
+			return nil, false
+		}
+		items = append([]json.RawMessage{reminderRaw}, items...)
 	}
 
 	return items, true
@@ -466,14 +569,43 @@ func structuredToolSignaturesMatch(structuredTools []json.RawMessage, expected [
 	return true
 }
 
-func rawToolChoiceMatchesCurrentTools(raw json.RawMessage, current *ToolChoice) bool {
-	if current == nil {
-		return true
+// hasNonEmptyTools reports whether the marshaled request carries at least one
+// tool. tool_choice must not be sent when the request has no tools.
+func hasNonEmptyTools(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
 	}
 
+	var tools []json.RawMessage
+	if json.Unmarshal(raw, &tools) != nil {
+		return false
+	}
+
+	return len(tools) > 0
+}
+
+func rawToolChoiceMatchesCurrentTools(raw json.RawMessage, current *ToolChoice) bool {
 	var rawChoice ToolChoice
 	if err := json.Unmarshal(raw, &rawChoice); err != nil {
 		return false
+	}
+
+	if (rawChoice.Type != nil && *rawChoice.Type == "allowed_tools") ||
+		(current != nil && current.Type != nil && *current.Type == "allowed_tools") {
+		if current == nil {
+			return false
+		}
+		// Matching only mode would restore a stale allowlist after a caller
+		// changed its members or replaced it with an unrestricted string mode.
+		expected, err := json.Marshal(&rawChoice)
+		if err != nil {
+			return false
+		}
+		actual, err := json.Marshal(current)
+		return err == nil && bytes.Equal(expected, actual)
+	}
+	if current == nil {
+		return true
 	}
 
 	currentSignature := toolChoiceSignature(current)

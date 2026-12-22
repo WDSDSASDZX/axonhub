@@ -1,11 +1,15 @@
 import { useEffect } from 'react';
 import { useChannels } from '../context/channels-context';
+import { useChannelDetails } from '../data/channels';
 import { ChannelsActionDialog } from './channels-action-dialog';
+import { ChannelsAPIKeyManagementDialog } from './channels-api-key-management-dialog';
 import { ChannelsArchiveDialog } from './channels-archive-dialog';
 import { ChannelsAvailabilityDialog } from './channels-availability-dialog';
 import { ChannelsBulkApplyTemplateDialog } from './channels-bulk-apply-template-dialog';
-import { ChannelsBulkClearTemplateDialog } from './channels-bulk-clear-template-dialog';
 import { ChannelsBulkArchiveDialog } from './channels-bulk-archive-dialog';
+import { ChannelsBulkAutoDisableDialog } from './channels-bulk-auto-disable-dialog';
+import { ChannelsBulkClearTemplateDialog } from './channels-bulk-clear-template-dialog';
+import { ChannelsBulkManageTagsDialog } from './channels-bulk-manage-tags-dialog';
 import { ChannelsBulkDeleteDialog } from './channels-bulk-delete-dialog';
 import { ChannelsBulkDisableDialog } from './channels-bulk-disable-dialog';
 import { ChannelsBulkEnableDialog } from './channels-bulk-enable-dialog';
@@ -14,20 +18,19 @@ import { ChannelsBulkOrderingDialog } from './channels-bulk-ordering-dialog';
 import { ChannelsBulkTestDialog } from './channels-bulk-test-dialog';
 import { ChannelsDeleteDialog } from './channels-delete-dialog';
 import { ChannelsDisabledAPIKeysDialog } from './channels-disabled-api-keys-dialog';
+import { ChannelsEndpointsDialog } from './channels-endpoints-dialog';
 import { ChannelsErrorResolvedDialog } from './channels-error-resolved-dialog';
 import { ChannelsModelMappingDialog } from './channels-model-mapping-dialog';
 import { ChannelsModelPriceDialog } from './channels-model-price-dialog';
 import { ChannelsOverrideDialog } from './channels-override-dialog';
 import { ChannelsProxyDialog } from './channels-proxy-dialog';
+import { ChannelsRateLimitDialog } from './channels-rate-limit-dialog';
 import { ChannelsStatusDialog } from './channels-status-dialog';
+import { ChannelsSystemSettingsDialog } from './channels-system-settings-dialog';
+import { ChannelsTemplateManagerDialog } from './channels-template-manager-dialog';
 import { ChannelsTestDialog } from './channels-test-dialog';
 import { ChannelsTestHistoryDrawer } from './channels-test-history-drawer';
-import { ChannelsAPIKeyManagementDialog } from './channels-api-key-management-dialog';
-import { ChannelsRateLimitDialog } from './channels-rate-limit-dialog';
 import { ChannelsTransformOptionsDialog } from './channels-transform-options-dialog';
-import { ChannelsEndpointsDialog } from './channels-endpoints-dialog';
-import { ChannelsSystemSettingsDialog } from './channels-system-settings-dialog';
-import { useChannelDetails } from '../data/channels';
 
 export function ChannelsDialogs() {
   const { open, setOpen, currentRow: partialCurrentRow, setCurrentRow, selectedChannels } = useChannels();
@@ -41,17 +44,25 @@ export function ChannelsDialogs() {
     }
   }, [detailsQuery.data, partialCurrentRow, setCurrentRow]);
 
+  useEffect(() => {
+    if (open || !partialCurrentRow) return;
+    // Cancel delayed cleanup if a row dialog reopens during its close animation.
+    const timeout = setTimeout(() => setCurrentRow(null), 500);
+    return () => clearTimeout(timeout);
+  }, [open, partialCurrentRow, setCurrentRow]);
+
   // List rows intentionally contain only fields required by visible columns.
   // Delay row-scoped dialogs until the full snapshot has been loaded so hiding
   // a column never removes data from edit/configuration dialogs.
   const currentRow =
-    partialCurrentRow &&
-    (!open || detailsQuery.isError || detailsQuery.data === partialCurrentRow)
+    partialCurrentRow && (!open || detailsQuery.isError || detailsQuery.data === partialCurrentRow)
       ? (detailsQuery.data ?? partialCurrentRow)
       : null;
   return (
     <>
       <ChannelsSystemSettingsDialog />
+
+      <ChannelsTemplateManagerDialog open={open === 'templates'} onOpenChange={(isOpen) => setOpen(isOpen ? 'templates' : null)} />
 
       <ChannelsActionDialog key='channel-add' open={open === 'add'} onOpenChange={(isOpen) => setOpen(isOpen ? 'add' : null)} />
 
@@ -65,9 +76,17 @@ export function ChannelsDialogs() {
 
       <ChannelsBulkDeleteDialog />
 
+      <ChannelsBulkManageTagsDialog />
+
       <ChannelsBulkApplyTemplateDialog
         open={open === 'bulkApplyTemplate'}
         onOpenChange={(isOpen) => setOpen(isOpen ? 'bulkApplyTemplate' : null)}
+        selectedChannels={selectedChannels}
+      />
+
+      <ChannelsBulkAutoDisableDialog
+        open={open === 'bulkAutoDisable'}
+        onOpenChange={(isOpen) => setOpen(isOpen ? 'bulkAutoDisable' : null)}
         selectedChannels={selectedChannels}
       />
 
@@ -81,15 +100,13 @@ export function ChannelsDialogs() {
         <>
           <ChannelsActionDialog
             key={`channel-edit-${currentRow.id}`}
+            onOpenModelMapping={() => setOpen('modelMapping')}
             open={open === 'edit'}
             onOpenChange={(isOpen) => {
               if (isOpen) {
                 setOpen('edit');
               } else {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
             currentRow={currentRow}
@@ -103,9 +120,6 @@ export function ChannelsDialogs() {
                 setOpen('duplicate');
               } else {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
             duplicateFromRow={currentRow}
@@ -113,15 +127,13 @@ export function ChannelsDialogs() {
 
           <ChannelsActionDialog
             key={`channel-view-models-${currentRow.id}`}
+            onOpenModelMapping={() => setOpen('modelMapping')}
             open={open === 'viewModels'}
             onOpenChange={(isOpen) => {
               if (isOpen) {
                 setOpen('viewModels');
               } else {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
             currentRow={currentRow}
@@ -134,9 +146,6 @@ export function ChannelsDialogs() {
             onOpenChange={(isOpen) => {
               if (!isOpen) {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
             currentRow={currentRow}
@@ -147,9 +156,6 @@ export function ChannelsDialogs() {
             open={open === 'settings'}
             onOpenChange={() => {
               setOpen('settings')
-              setTimeout(() => {
-                setCurrentRow(null)
-              }, 500)
             }}
             currentRow={currentRow}
           /> */}
@@ -162,9 +168,6 @@ export function ChannelsDialogs() {
                 setOpen('modelMapping');
               } else {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
             currentRow={currentRow}
@@ -178,9 +181,6 @@ export function ChannelsDialogs() {
             onOpenChange={(isOpen) => {
               if (!isOpen) {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
             currentRow={currentRow}
@@ -192,9 +192,6 @@ export function ChannelsDialogs() {
             onOpenChange={(isOpen) => {
               if (!isOpen) {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
             currentRow={currentRow}
@@ -208,9 +205,6 @@ export function ChannelsDialogs() {
                 setOpen('status');
               } else {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
             currentRow={currentRow}
@@ -224,9 +218,6 @@ export function ChannelsDialogs() {
                 setOpen('archive');
               } else {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
             currentRow={currentRow}
@@ -240,9 +231,6 @@ export function ChannelsDialogs() {
                 setOpen('test');
               } else {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
             channel={currentRow}
@@ -256,9 +244,6 @@ export function ChannelsDialogs() {
                 setOpen('testHistory');
               } else {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
             channel={currentRow}
@@ -270,9 +255,6 @@ export function ChannelsDialogs() {
             onOpenChange={(isOpen) => {
               if (!isOpen) {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
           />
@@ -283,9 +265,6 @@ export function ChannelsDialogs() {
             onOpenChange={(isOpen) => {
               if (!isOpen) {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
             currentRow={currentRow}
@@ -297,9 +276,6 @@ export function ChannelsDialogs() {
             onOpenChange={(isOpen) => {
               if (!isOpen) {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
             currentRow={currentRow}
@@ -311,9 +287,6 @@ export function ChannelsDialogs() {
             onOpenChange={(isOpen) => {
               if (!isOpen) {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
             channel={currentRow}
@@ -325,9 +298,6 @@ export function ChannelsDialogs() {
             onOpenChange={(isOpen) => {
               if (!isOpen) {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
           />
@@ -338,9 +308,6 @@ export function ChannelsDialogs() {
             onOpenChange={(isOpen) => {
               if (!isOpen) {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
             currentRow={currentRow}
@@ -352,9 +319,6 @@ export function ChannelsDialogs() {
             onOpenChange={(isOpen) => {
               if (!isOpen) {
                 setOpen(null);
-                setTimeout(() => {
-                  setCurrentRow(null);
-                }, 500);
               }
             }}
           />

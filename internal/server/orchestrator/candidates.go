@@ -19,7 +19,6 @@ import (
 	"github.com/looplj/axonhub/internal/log"
 	"github.com/looplj/axonhub/internal/objects"
 	"github.com/looplj/axonhub/internal/server/biz"
-	"github.com/looplj/axonhub/internal/server/biz/provider_quota"
 	"github.com/looplj/axonhub/llm"
 )
 
@@ -35,6 +34,10 @@ type ChannelModelsCandidate struct {
 	modelAPIFormats    []string
 	TraceSticky        bool // selected from the last successful trace or thread channel
 	ModelRoutingPolicy *ModelRoutingPolicy
+	// DefaultMaxTokens is the AxonHub model card output limit, used as the
+	// Anthropic max_tokens fallback when the client omitted an output cap.
+	// Zero means the catalog model has no usable limit.
+	DefaultMaxTokens int64
 }
 
 // ModelRoutingPolicy contains model-level overrides carried from model
@@ -109,7 +112,7 @@ func (s *DefaultSelector) Select(ctx context.Context, req *llm.Request) ([]*Chan
 	if err != nil {
 		if ent.IsNotFound(err) {
 			// Check if fallback to legacy channel selection is allowed
-			settings := s.SystemService.ModelSettingsOrDefault(ctx)
+			settings := s.modelSettings(ctx)
 			if settings.FallbackToChannelsOnModelNotFound {
 				return s.selectChannelCadidates(ctx, req)
 			}
@@ -123,6 +126,16 @@ func (s *DefaultSelector) Select(ctx context.Context, req *llm.Request) ([]*Chan
 	return candidates, nil
 }
 
+// modelSettings prefers the snapshot of the request being served, since the
+// selector is shared across requests.
+func (s *DefaultSelector) modelSettings(ctx context.Context) *biz.SystemModelSettings {
+	if settings := requestSettingsFromContext(ctx); settings != nil {
+		return &settings.ModelSettings
+	}
+
+	return s.SystemService.ModelSettingsOrDefault(ctx)
+}
+
 // selectChannelCadidates performs the original channel selection logic.
 func (s *DefaultSelector) selectChannelCadidates(ctx context.Context, req *llm.Request) ([]*ChannelModelsCandidate, error) {
 	channels := s.ChannelService.GetEnabledChannels()
@@ -132,13 +145,13 @@ func (s *DefaultSelector) selectChannelCadidates(ctx context.Context, req *llm.R
 		entries := ch.GetModelEntries()
 
 		entry, ok := entries[req.Model]
-		if !ok {
+		if !ok || !allowsChannelModelForRequest(ch, entry, req.RequestType) {
 			continue
 		}
 
-		endpoints := applyForcedAPIFormats(ctx, ch, []biz.ChannelModelEntry{entry}, req.Model, ch.ResolveEndpoints())
-		apiFormat := SelectAPIFormat(endpoints, req)
-		if req.RequestType == llm.RequestTypeAlphaSearch && apiFormat == "" {
+		endpoints, forced := applyForcedAPIFormatsForRequest(ctx, ch, []biz.ChannelModelEntry{entry}, req.Model, req.RequestType, ch.ResolveEndpoints())
+		apiFormat := selectEndpointAPIFormat(ctx, ch, endpoints, req, forced)
+		if requiresExplicitEndpoint(req.RequestType) && apiFormat == "" {
 			continue
 		}
 
@@ -167,7 +180,7 @@ func (s *DefaultSelector) selectModelCandidates(ctx context.Context, req *llm.Re
 		return nil, fmt.Errorf("failed to query AxonHub Model: %w", err)
 	}
 
-	systemSettings := s.SystemService.ModelSettingsOrDefault(ctx)
+	systemSettings := s.modelSettings(ctx)
 	developerAssociationCount, modelAssociationCount, developerInheritanceDisabled := effectiveAssociationSourceCounts(systemSettings, model)
 	associations := biz.EffectiveModelAssociations(systemSettings, model)
 	if log.DebugEnabled(ctx) {
@@ -222,8 +235,10 @@ func (s *DefaultSelector) selectModelCandidates(ctx context.Context, req *llm.Re
 		LoadBalancerStrategy: strategy,
 		TraceStickyMode:      traceStickyMode,
 	}
+	defaultMaxTokens := modelCardOutputLimit(model)
 	for _, candidate := range candidates {
 		candidate.ModelRoutingPolicy = modelRoutingPolicy
+		candidate.DefaultMaxTokens = defaultMaxTokens
 	}
 
 	if log.DebugEnabled(ctx) {
@@ -601,6 +616,14 @@ func aggregateChannelModelCandidates(resolvedCandidates []*resolvedAssociationCa
 	return candidates
 }
 
+func modelCardOutputLimit(m *ent.Model) int64 {
+	if m == nil || m.ModelCard == nil || m.ModelCard.Limit.Output <= 0 {
+		return 0
+	}
+
+	return int64(m.ModelCard.Limit.Output)
+}
+
 // getLatestChannelUpdateTime returns the latest update time among all channels.
 func (s *DefaultSelector) getLatestChannelUpdateTime(channels []*biz.Channel) time.Time {
 	if len(channels) == 0 {
@@ -662,19 +685,20 @@ type LoadBalancedSelector struct {
 	wrapped                 CandidateSelector
 	loadBalancer            *LoadBalancer
 	loadBalancers           map[string]*LoadBalancer
-	policy                  RetryPolicyProvider
+	retryPolicy             *biz.RetryPolicy
 	previousChannelProvider PreviousChannelProvider
 	apiKey                  *ent.APIKey
 	effectiveRoutingPolicy  *EffectiveRoutingPolicy
+	quotaGate               *QuotaRoutingGate
 }
 
 // WithLoadBalancedSelector creates a selector that applies load balancing to sort candidates.
-// The policy is used to determine the retry policy for early stopping.
-func WithLoadBalancedSelector(wrapped CandidateSelector, loadBalancer *LoadBalancer, policy RetryPolicyProvider) *LoadBalancedSelector {
+// The retry policy determines the trace sticky mode and how many candidates to keep.
+func WithLoadBalancedSelector(wrapped CandidateSelector, loadBalancer *LoadBalancer, retryPolicy *biz.RetryPolicy) *LoadBalancedSelector {
 	return &LoadBalancedSelector{
 		wrapped:      wrapped,
 		loadBalancer: loadBalancer,
-		policy:       policy,
+		retryPolicy:  retryPolicy,
 	}
 }
 
@@ -684,13 +708,13 @@ func WithLoadBalancedSelector(wrapped CandidateSelector, loadBalancer *LoadBalan
 func WithTraceStickyLoadBalancedSelector(
 	wrapped CandidateSelector,
 	loadBalancer *LoadBalancer,
-	policy RetryPolicyProvider,
+	retryPolicy *biz.RetryPolicy,
 	previousChannelProvider PreviousChannelProvider,
 ) *LoadBalancedSelector {
 	return &LoadBalancedSelector{
 		wrapped:                 wrapped,
 		loadBalancer:            loadBalancer,
-		policy:                  policy,
+		retryPolicy:             retryPolicy,
 		previousChannelProvider: previousChannelProvider,
 	}
 }
@@ -700,32 +724,41 @@ func WithTraceStickyLoadBalancedSelector(
 func WithRoutingPolicyLoadBalancedSelector(
 	wrapped CandidateSelector,
 	loadBalancers map[string]*LoadBalancer,
-	policy RetryPolicyProvider,
+	retryPolicy *biz.RetryPolicy,
 	previousChannelProvider PreviousChannelProvider,
 	apiKey *ent.APIKey,
 	effectiveRoutingPolicy *EffectiveRoutingPolicy,
+	quotaGate *QuotaRoutingGate,
 ) *LoadBalancedSelector {
 	return &LoadBalancedSelector{
 		wrapped:                 wrapped,
 		loadBalancers:           loadBalancers,
-		policy:                  policy,
+		retryPolicy:             retryPolicy,
 		previousChannelProvider: previousChannelProvider,
 		apiKey:                  apiKey,
 		effectiveRoutingPolicy:  effectiveRoutingPolicy,
+		quotaGate:               quotaGate,
 	}
 }
 
 func (s *LoadBalancedSelector) Select(ctx context.Context, req *llm.Request) ([]*ChannelModelsCandidate, error) {
+	return s.selectCandidates(ctx, req, false)
+}
+
+// SelectAll returns the effective policy ordering without applying the retry
+// shortlist or tracking a selection. The caller tracks the first candidate
+// that can actually serve its request.
+func (s *LoadBalancedSelector) SelectAll(ctx context.Context, req *llm.Request) ([]*ChannelModelsCandidate, error) {
+	return s.selectCandidates(ctx, req, true)
+}
+
+func (s *LoadBalancedSelector) selectCandidates(ctx context.Context, req *llm.Request, selectAll bool) ([]*ChannelModelsCandidate, error) {
 	candidates, err := s.wrapped.Select(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	if personalPolicyManages(candidates) {
-		ctx = context.WithValue(ctx, personalPolicyContextKey{}, true)
-	}
 
-	// Get retry policy to determine the required number of candidates
-	retryPolicy := s.policy.RetryPolicyOrDefault(ctx)
+	retryPolicy := s.retryPolicy
 	loadBalancer := s.loadBalancer
 	traceStickyMode := retryPolicy.TraceStickyMode
 	if s.effectiveRoutingPolicy != nil {
@@ -749,27 +782,58 @@ func (s *LoadBalancedSelector) Select(ctx context.Context, req *llm.Request) ([]
 	}
 
 	requiredCount := 1
-	if retryPolicy.Enabled {
+	if selectAll {
+		requiredCount = len(candidates)
+	} else if retryPolicy.Enabled {
 		requiredCount = 1 + retryPolicy.MaxChannelRetries
 	}
 
-	if traceStickyMode == biz.TraceStickyPreferPreviousChannel && !personalPolicyActive(ctx) {
-		if stickyCandidate, remainingCandidates := s.selectTraceStickyCandidate(ctx, candidates); stickyCandidate != nil {
-			stickyCandidate.TraceSticky = true
-
-			fallbackCount := max(requiredCount-1, 0)
-			fallbackCandidates := s.sortCandidates(ctx, loadBalancer, remainingCandidates, req, fallbackCount, false)
-			result := append([]*ChannelModelsCandidate{stickyCandidate}, fallbackCandidates...)
-
-			if loadBalancer != nil {
-				loadBalancer.TrackSelection(stickyCandidate)
-			}
-
-			return result, nil
-		}
+	stickyID, stickyOK := 0, false
+	if traceStickyMode == biz.TraceStickyPreferPreviousChannel {
+		stickyID, stickyOK = s.resolveStickyChannelID(ctx, req, candidates)
 	}
 
-	return s.sortCandidates(ctx, loadBalancer, candidates, req, requiredCount, true), nil
+	var quotaFallback []*ChannelModelsCandidate
+	if s.quotaGate != nil {
+		var lastResort []*ChannelModelsCandidate
+		candidates, lastResort = s.quotaGate.Filter(ctx, candidates, req, stickyID)
+		quotaFallback = quotaFallbackCandidates(lastResort, quotaFallbackLimit(retryPolicy))
+	}
+
+	// Prefer the parent only after quota admission, before load balancing trims
+	// the candidate list to fit the retry budget.
+	pinned, remaining := extractStickyCandidate(candidates, guardianReviewParentChannelID(ctx))
+	if pinned == nil && stickyOK {
+		pinned, remaining = s.pinStickyCandidate(candidates, stickyID)
+		if pinned != nil {
+			pinned.TraceSticky = true
+		}
+	}
+	if pinned != nil {
+		fallbackCount := max(requiredCount-1, 0)
+		fallbackCandidates := s.sortCandidatesWithCursor(ctx, loadBalancer, remaining, req, fallbackCount, requiredCount, false, false)
+		result := make([]*ChannelModelsCandidate, 0, 1+len(fallbackCandidates)+len(quotaFallback))
+		result = append(result, pinned)
+		result = append(result, fallbackCandidates...)
+		result = append(result, quotaFallback...)
+
+		if loadBalancer != nil && !selectAll {
+			loadBalancer.TrackSelection(pinned)
+		}
+
+		return result, nil
+	}
+
+	preferred := s.sortCandidatesWithCursor(ctx, loadBalancer, candidates, req, requiredCount, requiredCount, !selectAll, true)
+	if len(quotaFallback) == 0 {
+		return preferred, nil
+	}
+
+	result := make([]*ChannelModelsCandidate, 0, len(preferred)+len(quotaFallback))
+	result = append(result, preferred...)
+	result = append(result, quotaFallback...)
+
+	return result, nil
 }
 
 func resolveLoadBalancer(loadBalancers map[string]*LoadBalancer, strategy string) (*LoadBalancer, string) {
@@ -784,23 +848,39 @@ func resolveLoadBalancer(loadBalancers map[string]*LoadBalancer, strategy string
 	return nil, strategy
 }
 
-// selectTraceStickyCandidate selects the previous trace channel first, then
-// the previous thread channel. A sticky channel must already be a
-// valid candidate after every request-level filter has run.
-func (s *LoadBalancedSelector) selectTraceStickyCandidate(
+// resolveStickyChannelID selects the previous trace channel first, then the
+// previous thread channel. When candidates are supplied, it preserves the
+// old behavior of falling through to the thread when the trace channel is not
+// among the candidates.
+func (s *LoadBalancedSelector) resolveStickyChannelID(
 	ctx context.Context,
-	candidates []*ChannelModelsCandidate,
-) (*ChannelModelsCandidate, []*ChannelModelsCandidate) {
-	if s.previousChannelProvider == nil || len(candidates) == 0 {
-		return nil, candidates
+	req *llm.Request,
+	candidateSets ...[]*ChannelModelsCandidate,
+) (int, bool) {
+	if s.previousChannelProvider == nil {
+		return 0, false
+	}
+	if len(candidateSets) > 0 && len(candidateSets[0]) == 0 {
+		return 0, false
+	}
+	hasCandidate := func(channelID int) bool {
+		if len(candidateSets) == 0 {
+			return channelID != 0
+		}
+		for _, candidate := range candidateSets[0] {
+			if candidate != nil && candidate.Channel != nil && candidate.Channel.ID == channelID {
+				return true
+			}
+		}
+		return false
 	}
 
 	if trace, ok := contexts.GetTrace(ctx); ok && trace != nil {
 		channelID, err := s.previousChannelProvider.GetPreviousChannelID(ctx, trace.ID)
 		if err != nil {
 			log.Warn(ctx, "failed to get previous trace channel", log.Int("trace_id", trace.ID), log.Cause(err))
-		} else if stickyCandidate, remainingCandidates := extractStickyCandidate(candidates, channelID); stickyCandidate != nil {
-			return stickyCandidate, remainingCandidates
+		} else if hasCandidate(channelID) {
+			return channelID, true
 		}
 	}
 
@@ -812,22 +892,33 @@ func (s *LoadBalancedSelector) selectTraceStickyCandidate(
 	}
 
 	if threadID == 0 {
-		return nil, candidates
+		return 0, false
 	}
 
 	channelID, err := s.previousChannelProvider.GetPreviousChannelIDByThread(ctx, threadID)
 	if err != nil {
 		log.Warn(ctx, "failed to get previous thread channel", log.Int("thread_id", threadID), log.Cause(err))
-		return nil, candidates
+		return 0, false
 	}
 
+	if !hasCandidate(channelID) {
+		return 0, false
+	}
+
+	return channelID, true
+}
+
+func (s *LoadBalancedSelector) pinStickyCandidate(
+	candidates []*ChannelModelsCandidate,
+	channelID int,
+) (*ChannelModelsCandidate, []*ChannelModelsCandidate) {
 	return extractStickyCandidate(candidates, channelID)
 }
 
 // extractStickyCandidate returns the highest-priority candidate for channelID
 // and removes every candidate for that channel from the fallback set. This
-// prevents a failed sticky channel from being retried through another
-// association entry.
+// prevents a sticky channel from receiving another retry budget through a
+// duplicate association entry after its same-channel retries are exhausted.
 func extractStickyCandidate(
 	candidates []*ChannelModelsCandidate,
 	channelID int,
@@ -864,13 +955,38 @@ func (s *LoadBalancedSelector) sortCandidates(
 	candidates []*ChannelModelsCandidate,
 	req *llm.Request,
 	requiredCount int,
+	// sortTopK stays the retry-policy size even when fewer candidates are
+	// required: the partial sort orders tied scores differently for each k.
+	sortTopK int,
 	trackSelection bool,
+) []*ChannelModelsCandidate {
+	return s.sortCandidatesWithCursor(ctx, loadBalancer, candidates, req, requiredCount, sortTopK, trackSelection, trackSelection)
+}
+
+func (s *LoadBalancedSelector) sortCandidatesWithCursor(
+	ctx context.Context,
+	loadBalancer *LoadBalancer,
+	candidates []*ChannelModelsCandidate,
+	req *llm.Request,
+	requiredCount int,
+	// sortTopK stays the retry-policy size even when fewer candidates are
+	// required: the partial sort orders tied scores differently for each k.
+	sortTopK int,
+	trackSelection bool,
+	advanceCursor bool,
 ) []*ChannelModelsCandidate {
 	if requiredCount <= 0 {
 		return nil
 	}
 
 	if len(candidates) <= 1 {
+		if loadBalancer != nil && len(candidates) == 1 {
+			if trackSelection {
+				loadBalancer.TrackModelSelection(req.Model, candidates[0])
+			} else if advanceCursor {
+				loadBalancer.advanceRoundRobinCursor(req.Model, candidates[0])
+			}
+		}
 		return candidates
 	}
 
@@ -895,32 +1011,11 @@ func (s *LoadBalancedSelector) sortCandidates(
 
 		// Apply load balancing to sort candidates within this priority group.
 		useStream := req.Stream != nil && *req.Stream
-		ctx = contextWithQuotaLimitType(ctx, string(provider_quota.RequestModality(req.Image != nil)))
 		var sortedCandidates []*ChannelModelsCandidate
 		if loadBalancer == nil {
 			sortedCandidates = group
-		} else if trackSelection && !personalPolicyActive(ctx) {
-			sortedCandidates = loadBalancer.Sort(ctx, group, req.Model, useStream)
 		} else {
-			sortedCandidates = loadBalancer.SortWithoutTracking(ctx, group, req.Model, useStream)
-		}
-		if personalPolicyActive(ctx) {
-			var err error
-			sortedCandidates, err = applyPersonalPolicy(sortedCandidates, req.Model)
-			if err != nil {
-				return nil
-			}
-			if loadBalancer != nil && loadBalancer.roundRobinHealthFilter != nil {
-				var healthy, unhealthy []*ChannelModelsCandidate
-				for _, candidate := range sortedCandidates {
-					if loadBalancer.roundRobinHealthFilter.IsUnhealthy(ctx, candidate.Channel) {
-						unhealthy = append(unhealthy, candidate)
-					} else {
-						healthy = append(healthy, candidate)
-					}
-				}
-				sortedCandidates = append(healthy, unhealthy...)
-			}
+			sortedCandidates = loadBalancer.sortForGroup(ctx, group, req.Model, useStream, sortTopK, advanceCursor && len(result) == 0)
 		}
 
 		// Add candidates, but stop if we have enough
@@ -937,9 +1032,13 @@ func (s *LoadBalancedSelector) sortCandidates(
 		}
 	}
 
-	if personalPolicyActive(ctx) && trackSelection && loadBalancer != nil && len(result) > 0 {
+	// Priority groups are sorted independently, but only the first candidate in
+	// the final result is selected for the initial attempt. Track it once after
+	// assembling the result so fallback groups are not counted prematurely.
+	if trackSelection && loadBalancer != nil && len(result) > 0 {
 		loadBalancer.TrackSelection(result[0])
 	}
+
 	if log.DebugEnabled(ctx) {
 		log.Debug(ctx, "Load balanced candidates for model",
 			log.String("model", req.Model),
@@ -949,6 +1048,70 @@ func (s *LoadBalancedSelector) sortCandidates(
 	}
 
 	return result
+}
+
+// quotaFallbackLimit bounds how many last-resort candidates a request may
+// append. Channel switching stops at MaxChannelRetries, so candidates beyond
+// that budget could never be reached; disabled retries append nothing.
+func quotaFallbackLimit(policy *biz.RetryPolicy) int {
+	if policy == nil || !policy.Enabled || policy.MaxChannelRetries <= 0 {
+		return 0
+	}
+
+	return policy.MaxChannelRetries
+}
+
+// quotaFallbackCandidates returns the pressured candidates that the quota gate
+// kept out of the preferred list, appended after every preferred candidate so
+// only a request that exhausted them can reach these channels. The routing
+// priority order is preserved and each channel appears once, so the limited
+// retry budget is not spent on duplicate candidates of the same channel.
+func quotaFallbackCandidates(candidates []*ChannelModelsCandidate, limit int) []*ChannelModelsCandidate {
+	if len(candidates) == 0 || limit <= 0 {
+		return nil
+	}
+
+	ordered := orderCandidatesByPriority(candidates)
+	fallback := make([]*ChannelModelsCandidate, 0, min(len(ordered), limit))
+	seenChannels := make(map[int]struct{}, len(ordered))
+
+	for _, candidate := range ordered {
+		if len(fallback) >= limit {
+			break
+		}
+
+		if _, ok := seenChannels[candidate.Channel.ID]; ok {
+			continue
+		}
+
+		seenChannels[candidate.Channel.ID] = struct{}{}
+		fallback = append(fallback, candidate)
+	}
+
+	return fallback
+}
+
+// orderCandidatesByPriority sorts candidates by routing priority (lower value
+// first) and preserves the original order inside a priority group.
+func orderCandidatesByPriority(candidates []*ChannelModelsCandidate) []*ChannelModelsCandidate {
+	groups := make(map[int][]*ChannelModelsCandidate, len(candidates))
+	for _, candidate := range candidates {
+		if candidate == nil {
+			continue
+		}
+
+		groups[candidate.Priority] = append(groups[candidate.Priority], candidate)
+	}
+
+	priorities := lo.Keys(groups)
+	slices.Sort(priorities)
+
+	ordered := make([]*ChannelModelsCandidate, 0, len(candidates))
+	for _, priority := range priorities {
+		ordered = append(ordered, groups[priority]...)
+	}
+
+	return ordered
 }
 
 // TagsFilterSelector is a decorator that filters candidates by allowed channel tags.
@@ -1017,15 +1180,25 @@ func (s *SpecifiedChannelSelector) Select(ctx context.Context, req *llm.Request)
 		return nil, fmt.Errorf("failed to get channel for test: %w", err)
 	}
 
-	entries := channel.GetDirectModelEntries()
+	entries := channel.GetModelEntries()
 
 	entry, ok := entries[req.Model]
+	if !ok {
+		entry, ok = channel.GetDirectModelEntries()[req.Model]
+	}
 	if !ok {
 		return nil, fmt.Errorf("model %s not supported in channel %s", req.Model, channel.Name)
 	}
 
-	endpoints := applyForcedAPIFormats(ctx, channel, []biz.ChannelModelEntry{entry}, req.Model, channel.ResolveEndpoints())
-	apiFormat := SelectAPIFormat(endpoints, req)
+	if !allowsChannelModelForRequest(channel, entry, req.RequestType) {
+		return nil, nil
+	}
+
+	endpoints, forced := applyForcedAPIFormatsForRequest(ctx, channel, []biz.ChannelModelEntry{entry}, req.Model, req.RequestType, channel.ResolveEndpoints())
+	apiFormat := selectEndpointAPIFormat(ctx, channel, endpoints, req, forced)
+	if requiresExplicitEndpoint(req.RequestType) && apiFormat == "" {
+		return []*ChannelModelsCandidate{}, nil
+	}
 
 	candidate := &ChannelModelsCandidate{
 		Channel:   channel,

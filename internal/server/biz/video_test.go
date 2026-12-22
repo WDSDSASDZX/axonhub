@@ -41,14 +41,17 @@ func newVideoServiceFixture(t *testing.T, channelType channel.Type, baseURL stri
 	client := enttest.NewEntClient(t, "sqlite3", "file:"+strings.ReplaceAll(t.Name(), "/", "_")+"?mode=memory&_fk=0")
 	t.Cleanup(func() { client.Close() })
 	ctx := authz.WithTestBypass(ent.NewContext(context.Background(), client))
-	channelEntity, err := client.Channel.Create().
+	channelCreate := client.Channel.Create().
 		SetName(t.Name()).
 		SetType(channelType).
 		SetBaseURL(baseURL).
 		SetCredentials(objects.ChannelCredentials{APIKey: "test-key"}).
 		SetSupportedModels([]string{"video-model"}).
-		SetDefaultTestModel("video-model").
-		Save(ctx)
+		SetDefaultTestModel("video-model")
+	if isZenmuxChannelType(channelType) {
+		channelCreate.SetEndpoints([]objects.ChannelEndpoint{{APIFormat: llm.APIFormatZenmuxVideo.String()}})
+	}
+	channelEntity, err := channelCreate.Save(ctx)
 	require.NoError(t, err)
 
 	channelService := NewChannelServiceForTest(client)
@@ -130,6 +133,44 @@ func TestVideoService_ExternalIDLookupRespectsAPIKeyProjectScope(t *testing.T) {
 	require.Error(t, err)
 	require.Error(t, fixture.service.DeleteTaskByExternalID(projectOneCtx, "project-two-task"))
 	require.Error(t, fixture.service.DeleteTaskByExternalID(projectTwoCtx, "project-one-task"))
+}
+
+func TestVideoService_InteractionsConversationIsNotVideoTask(t *testing.T) {
+	fixture := newVideoServiceFixture(t, channel.TypeZenmux, "https://example.invalid")
+	task := fixture.createTask(t, llm.APIFormatGeminiInteractions.String(), "conversation-id")
+	_, err := fixture.client.Request.UpdateOneID(task.ID).SetResponseBody(objects.JSONRawMessage(`{"object":"interaction","status":"completed"}`)).Save(fixture.ctx)
+	require.NoError(t, err)
+	ctx := contexts.WithProjectID(fixture.ctx, 1)
+	_, err = fixture.service.GetTaskByExternalID(ctx, task.ExternalID)
+	require.True(t, ent.IsNotFound(err), "conversation IDs must never be polled as video tasks: %v", err)
+	err = fixture.service.DeleteTaskByExternalID(ctx, task.ExternalID)
+	require.True(t, ent.IsNotFound(err), "conversation IDs must never delete provider state: %v", err)
+}
+
+func TestVideoService_InteractionsTaskWithoutBodyRetention(t *testing.T) {
+	fixture := newVideoServiceFixture(t, channel.TypeZenmux, "https://example.invalid")
+	format := llm.APIFormatGeminiInteractions.String()
+	task := fixture.createTask(t, format, VideoTaskExternalID(format, "provider-id"))
+	fixture.createExecution(t, task, llm.APIFormatZenmuxVideo.String(), "provider-id")
+	loaded, _, _, err := fixture.service.loadTask(fixture.ctx, task.ID)
+	require.NoError(t, err)
+	require.Equal(t, "provider-id", videoProviderID(loaded))
+}
+
+func TestInteractionsVideoCredentialSelection(t *testing.T) {
+	index, suffix := 2, "beta"
+	exec := &ent.RequestExecution{ChannelAPIKeyIndex: &index, ChannelAPIKeySuffix: &suffix}
+	ref, err := interactionTaskCredential([]string{"key-alpha", "key-beta"}, exec)
+	require.NoError(t, err)
+	require.Equal(t, "key-beta", ref)
+	_, err = interactionTaskCredential([]string{"key-beta", "key-alpha"}, exec)
+	require.Error(t, err)
+	exec.ChannelAPIKeyIndex = nil
+	_, err = interactionTaskCredential([]string{"key-alpha", "key-beta"}, exec)
+	require.Error(t, err)
+	ref, err = interactionTaskCredential([]string{"key-beta"}, exec)
+	require.NoError(t, err)
+	require.Equal(t, "key-beta", ref)
 }
 
 func (f videoServiceFixture) createExecution(t *testing.T, task *ent.Request, format, externalID string) {

@@ -2,18 +2,23 @@ package orchestrator
 
 import (
 	"context"
+	"net/http"
 	"regexp"
+	"sync/atomic"
 	"time"
 
 	"github.com/tidwall/gjson"
 
+	"github.com/looplj/axonhub/internal/ent/requestexecution"
 	"github.com/looplj/axonhub/internal/log"
 	"github.com/looplj/axonhub/internal/pkg/xcontext"
 	"github.com/looplj/axonhub/internal/pkg/xerrors"
 	"github.com/looplj/axonhub/internal/server/biz"
 	"github.com/looplj/axonhub/llm"
 	"github.com/looplj/axonhub/llm/httpclient"
+	"github.com/looplj/axonhub/llm/modelname"
 	"github.com/looplj/axonhub/llm/pipeline"
+	"github.com/looplj/axonhub/llm/transformer/mistral"
 )
 
 // Precompiled regex patterns for sanitizeResponseBody to avoid recompiling on each call.
@@ -54,7 +59,38 @@ type persistRequestExecutionMiddleware struct {
 
 	outbound *PersistentOutboundTransformer
 
-	rawResponse *httpclient.Response
+	rawResponse    *httpclient.Response
+	headerObserver *executionHeaderObserver
+}
+
+// executionHeaderObserver keeps the upstream response headers of one execution in
+// memory. The execution's terminal update writes them, so reading the response body
+// does not wait for a database write when the headers arrive.
+type executionHeaderObserver struct {
+	executionID int
+	observed    atomic.Bool
+	headers     atomic.Pointer[http.Header]
+}
+
+func (o *executionHeaderObserver) observe(_ context.Context, headers http.Header) {
+	o.observed.Store(true)
+	cloned := headers.Clone()
+	o.headers.Store(&cloned)
+}
+
+func (o *executionHeaderObserver) load() http.Header {
+	if headers := o.headers.Load(); headers != nil {
+		return *headers
+	}
+	return nil
+}
+
+// executionResponseHeaders returns the upstream response headers observed for executionID.
+func (s *PersistenceState) executionResponseHeaders(executionID int) http.Header {
+	if s == nil || s.ExecutionHeaders == nil || s.ExecutionHeaders.executionID != executionID {
+		return nil
+	}
+	return s.ExecutionHeaders.load()
 }
 
 func persistRequestExecution(outbound *PersistentOutboundTransformer) pipeline.Middleware {
@@ -68,8 +104,19 @@ func (m *persistRequestExecutionMiddleware) Name() string {
 }
 
 func (m *persistRequestExecutionMiddleware) OnOutboundRawRequest(ctx context.Context, request *httpclient.Request) (*httpclient.Request, error) {
+	// This middleware is reused across attempts. Response metadata belongs only
+	// to the execution created for this outbound request.
+	m.rawResponse = nil
+
 	state := m.outbound.state
-	if state == nil || state.RequestExec != nil {
+	if state == nil {
+		return request, nil
+	}
+	if state.RequestExec != nil {
+		if m.headerObserver != nil {
+			m.headerObserver.observed.Store(false)
+			request.OnResponseHeaders = m.headerObserver.observe
+		}
 		return request, nil
 	}
 
@@ -78,9 +125,6 @@ func (m *persistRequestExecutionMiddleware) OnOutboundRawRequest(ctx context.Con
 		return request, nil
 	}
 
-	candidate := state.ChannelModelsCandidates[state.CurrentCandidateIndex]
-	entry := candidate.Models[state.CurrentModelIndex]
-
 	// Prefer the API format of the actual outbound request: transformers may emit
 	// multiple formats (e.g. OpenAI outbound also builds audio speech/transcription
 	// requests) while APIFormat() only reports the primary one.
@@ -88,6 +132,10 @@ func (m *persistRequestExecutionMiddleware) OnOutboundRawRequest(ctx context.Con
 	if request.APIFormat != "" {
 		format = llm.APIFormat(request.APIFormat)
 	}
+	// Keep the channel model used for routing and pricing. Provider transforms
+	// and body overrides may change the model in the final HTTP request.
+	candidate := state.ChannelModelsCandidates[state.CurrentCandidateIndex]
+	entry := candidate.Models[state.CurrentModelIndex]
 
 	requestExec, err := state.RequestService.CreateRequestExecution(
 		ctx,
@@ -102,23 +150,24 @@ func (m *persistRequestExecutionMiddleware) OnOutboundRawRequest(ctx context.Con
 		return nil, err
 	}
 
-	// Update request with channel ID after channel selection
+	// The request's terminal update persists the selected channel.
 	if state.Request != nil && state.Request.ChannelID != channel.ID {
-		err := state.RequestService.UpdateRequestChannelID(ctx, state.Request.ID, channel.ID)
-		if err != nil {
-			return nil, err
-		}
-		// Update the in-memory state to prevent duplicate updates and ensure consistency
-		state.Request.ChannelID = channel.ID
+		state.RequestService.AssignRequestChannel(ctx, state.Request, channel.ID)
 	}
 
 	state.RequestExec = requestExec
+	m.headerObserver = &executionHeaderObserver{executionID: requestExec.ID}
+	state.ExecutionHeaders = m.headerObserver
+	request.OnResponseHeaders = m.headerObserver.observe
 
 	return request, nil
 }
 
 func (m *persistRequestExecutionMiddleware) OnOutboundRawResponse(ctx context.Context, response *httpclient.Response) (*httpclient.Response, error) {
 	m.rawResponse = response
+	if response != nil && m.headerObserver != nil && !m.headerObserver.observed.Load() {
+		m.headerObserver.observe(ctx, response.Headers)
+	}
 	return response, nil
 }
 
@@ -172,12 +221,16 @@ func (m *persistRequestExecutionMiddleware) OnOutboundLlmResponse(ctx context.Co
 	// before persisting into the JSON response_body column.
 	respBody := audioSafeResponseBody(llmResp.RequestType, m.rawResponse.Headers.Get("Content-Type"), m.rawResponse.Body)
 
-	err := state.RequestService.UpdateRequestExecutionCompleted(
+	err := state.RequestService.UpdateRequestExecutionFinalized(
 		persistCtx,
-		state.RequestExec.ID,
+		state.RequestExec,
+		requestexecution.StatusCompleted,
+		"",
 		llmResp.ID,
 		respBody,
 		metrics,
+		modelname.FromResponse(m.rawResponse, llm.APIFormat(state.RequestExec.Format)),
+		state.executionResponseHeaders(state.RequestExec.ID),
 	)
 	if err != nil {
 		log.Warn(persistCtx, "Failed to update request execution status to completed", log.Cause(err))
@@ -187,9 +240,15 @@ func (m *persistRequestExecutionMiddleware) OnOutboundLlmResponse(ctx context.Co
 }
 
 func (m *persistRequestExecutionMiddleware) OnOutboundRawError(ctx context.Context, err error) {
+	// Unlike queue/RPM rejection, plugin overload precedes this middleware's
+	// request callback, so this attempt has no execution to update.
+	if isPluginOverloaded(err) {
+		return
+	}
 	// Update request execution with the real error message when request fails
 	state := m.outbound.state
 	if state == nil || state.RequestExec == nil {
+		publishRequestAttemptFailed(ctx, state, err)
 		return
 	}
 
@@ -219,15 +278,21 @@ func (m *persistRequestExecutionMiddleware) OnOutboundRawError(ctx context.Conte
 
 	failure := ClassifyUpstreamTransportError(err)
 
-	updateErr := state.RequestService.UpdateRequestExecutionFailed(
+	updateErr := state.RequestService.UpdateRequestExecutionStatusWithMetrics(
 		persistCtx,
-		state.RequestExec.ID,
+		state.RequestExec,
+		requestexecution.StatusFailed,
 		ExtractErrorMessage(failure),
 		ExtractErrorInfo(failure),
+		nil,
+		modelname.FromResponse(m.rawResponse, llm.APIFormat(state.RequestExec.Format)),
+		state.executionResponseHeaders(state.RequestExec.ID),
 	)
 	if updateErr != nil {
 		log.Warn(persistCtx, "Failed to update request execution status to failed", log.Cause(updateErr))
 	}
+
+	publishRequestAttemptFailed(ctx, state, err)
 }
 
 // ExtractErrorInfo extracts HTTP status code and sanitized response body from error.
@@ -279,6 +344,10 @@ func ExtractErrorMessage(err error) string {
 
 	if message2.Exists() && message2.Type == gjson.String {
 		return message2.String()
+	}
+
+	if msg := mistral.ErrorMessage(httpErr.Body); msg != "" {
+		return msg
 	}
 
 	return httpErr.Error()

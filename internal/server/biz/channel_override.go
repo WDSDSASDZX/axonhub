@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http"
 	"strings"
 
 	"github.com/samber/lo"
 
+	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/log"
 	"github.com/looplj/axonhub/internal/objects"
 )
@@ -65,22 +67,18 @@ func (c *Channel) GetHeaderOverrideOperations() []objects.OverrideOperation {
 		return c.cachedOverrideHeaders
 	}
 
-	if c.Settings != nil {
-		// New schema field takes precedence. Even an explicit empty slice means "no overrides".
-		if c.Settings.HeaderOverrideOperations != nil {
-			c.cachedOverrideHeaders = c.Settings.HeaderOverrideOperations
-			return c.cachedOverrideHeaders
-		}
-	}
-
-	if c.Settings == nil || len(c.Settings.OverrideHeaders) == 0 {
-		c.cachedOverrideHeaders = make([]objects.OverrideOperation, 0)
-		return c.cachedOverrideHeaders
-	}
-
-	c.cachedOverrideHeaders = objects.HeaderEntriesToOverrideOperations(c.Settings.OverrideHeaders)
-
+	c.cachedOverrideHeaders = channelHeaderOverrideOperations(c.Channel)
 	return c.cachedOverrideHeaders
+}
+
+func channelHeaderOverrideOperations(ch *ent.Channel) []objects.OverrideOperation {
+	if ch.Settings == nil || (ch.Settings.HeaderOverrideOperations == nil && len(ch.Settings.OverrideHeaders) == 0) {
+		return []objects.OverrideOperation{}
+	}
+	if ch.Settings.HeaderOverrideOperations != nil {
+		return ch.Settings.HeaderOverrideOperations
+	}
+	return objects.HeaderEntriesToOverrideOperations(ch.Settings.OverrideHeaders)
 }
 
 const ClearHeaderDirective = "__AXONHUB_CLEAR__"
@@ -307,4 +305,58 @@ func deepMergeMap(base, override map[string]any) map[string]any {
 	}
 
 	return result
+}
+
+// ApplyModelFetchHeaderOverrides applies the channel's header override operations to an
+// HTTP request used for model-list probing.
+//
+// Model probing runs outside the LLM request pipeline, so there is no RenderContext to
+// evaluate against: operations guarded by a Condition and set-values containing a template
+// placeholder ("{{") are skipped. Unconditional literal operations use the same semantics as
+// the chat/completion path (applyOverrideOperationToHeaders in
+// internal/server/orchestrator/override.go): set, delete, rename, copy. The legacy
+// "__AXONHUB_CLEAR__" value deletes the header.
+func ApplyModelFetchHeaderOverrides(headers http.Header, ops []objects.OverrideOperation) {
+	if headers == nil || len(ops) == 0 {
+		return
+	}
+
+	for _, op := range ops {
+		if op.Condition != "" {
+			continue
+		}
+
+		switch op.Op {
+		case objects.OverrideOpSet:
+			if strings.Contains(op.Value, "{{") {
+				// A templated value cannot be rendered without an LLM request context;
+				// sending the raw template would corrupt the probe request.
+				continue
+			}
+
+			if op.Value == ClearHeaderDirective {
+				headers.Del(op.Path)
+				continue
+			}
+
+			headers.Set(op.Path, op.Value)
+		case objects.OverrideOpDelete:
+			headers.Del(op.Path)
+		case objects.OverrideOpRename:
+			values := headers.Values(op.From)
+			if len(values) == 0 {
+				continue
+			}
+
+			headers.Del(op.From)
+
+			for _, v := range values {
+				headers.Add(op.To, v)
+			}
+		case objects.OverrideOpCopy:
+			for _, v := range headers.Values(op.From) {
+				headers.Add(op.To, v)
+			}
+		}
+	}
 }

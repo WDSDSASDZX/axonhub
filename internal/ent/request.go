@@ -30,6 +30,8 @@ type Request struct {
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 	// API Key ID of the request, null for the request from the Admin.
 	APIKeyID int `json:"api_key_id,omitempty"`
+	// User ID of the Playground request creator
+	UserID *int `json:"user_id,omitempty"`
 	// Project ID, default to 1 for backward compatibility
 	ProjectID int `json:"project_id,omitempty"`
 	// Trace ID that this request belongs to
@@ -48,6 +50,10 @@ type Request struct {
 	RequestHeaders objects.JSONRawMessage `json:"request_headers,omitempty"`
 	// RequestBody holds the value of the "request_body" field.
 	RequestBody objects.JSONRawMessage `json:"request_body,omitempty"`
+	// Request body is a manifest referencing project-scoped content chunks
+	RequestBodyChunked bool `json:"request_body_chunked,omitempty"`
+	// Response headers sent to the client, with sensitive values masked
+	ResponseHeaders objects.JSONRawMessage `json:"response_headers,omitempty"`
 	// ResponseBody holds the value of the "response_body" field.
 	ResponseBody objects.JSONRawMessage `json:"response_body,omitempty"`
 	// ResponseChunks holds the value of the "response_chunks" field.
@@ -62,6 +68,8 @@ type Request struct {
 	Stream bool `json:"stream,omitempty"`
 	// ClientIP holds the value of the "client_ip" field.
 	ClientIP string `json:"client_ip,omitempty"`
+	// UserAgent holds the value of the "user_agent" field.
+	UserAgent string `json:"user_agent,omitempty"`
 	// MetricsLatencyMs holds the value of the "metrics_latency_ms" field.
 	MetricsLatencyMs *int64 `json:"metrics_latency_ms,omitempty"`
 	// MetricsFirstTokenLatencyMs holds the value of the "metrics_first_token_latency_ms" field.
@@ -84,6 +92,8 @@ type Request struct {
 
 // RequestEdges holds the relations/edges for other nodes in the graph.
 type RequestEdges struct {
+	// RequestBodyChunks holds the value of the request_body_chunks edge.
+	RequestBodyChunks []*RequestBodyChunkRef `json:"request_body_chunks,omitempty"`
 	// APIKey holds the value of the api_key edge.
 	APIKey *APIKey `json:"api_key,omitempty"`
 	// Project holds the value of the project edge.
@@ -100,12 +110,22 @@ type RequestEdges struct {
 	UsageLogs []*UsageLog `json:"usage_logs,omitempty"`
 	// loadedTypes holds the information for reporting if a
 	// type was loaded (or requested) in eager-loading or not.
-	loadedTypes [7]bool
+	loadedTypes [8]bool
 	// totalCount holds the count of the edges above.
 	totalCount [7]map[string]int
 
-	namedExecutions map[string][]*RequestExecution
-	namedUsageLogs  map[string][]*UsageLog
+	namedRequestBodyChunks map[string][]*RequestBodyChunkRef
+	namedExecutions        map[string][]*RequestExecution
+	namedUsageLogs         map[string][]*UsageLog
+}
+
+// RequestBodyChunksOrErr returns the RequestBodyChunks value or an error if the edge
+// was not loaded in eager-loading.
+func (e RequestEdges) RequestBodyChunksOrErr() ([]*RequestBodyChunkRef, error) {
+	if e.loadedTypes[0] {
+		return e.RequestBodyChunks, nil
+	}
+	return nil, &NotLoadedError{edge: "request_body_chunks"}
 }
 
 // APIKeyOrErr returns the APIKey value or an error if the edge
@@ -113,7 +133,7 @@ type RequestEdges struct {
 func (e RequestEdges) APIKeyOrErr() (*APIKey, error) {
 	if e.APIKey != nil {
 		return e.APIKey, nil
-	} else if e.loadedTypes[0] {
+	} else if e.loadedTypes[1] {
 		return nil, &NotFoundError{label: apikey.Label}
 	}
 	return nil, &NotLoadedError{edge: "api_key"}
@@ -124,7 +144,7 @@ func (e RequestEdges) APIKeyOrErr() (*APIKey, error) {
 func (e RequestEdges) ProjectOrErr() (*Project, error) {
 	if e.Project != nil {
 		return e.Project, nil
-	} else if e.loadedTypes[1] {
+	} else if e.loadedTypes[2] {
 		return nil, &NotFoundError{label: project.Label}
 	}
 	return nil, &NotLoadedError{edge: "project"}
@@ -135,7 +155,7 @@ func (e RequestEdges) ProjectOrErr() (*Project, error) {
 func (e RequestEdges) TraceOrErr() (*Trace, error) {
 	if e.Trace != nil {
 		return e.Trace, nil
-	} else if e.loadedTypes[2] {
+	} else if e.loadedTypes[3] {
 		return nil, &NotFoundError{label: trace.Label}
 	}
 	return nil, &NotLoadedError{edge: "trace"}
@@ -146,7 +166,7 @@ func (e RequestEdges) TraceOrErr() (*Trace, error) {
 func (e RequestEdges) DataStorageOrErr() (*DataStorage, error) {
 	if e.DataStorage != nil {
 		return e.DataStorage, nil
-	} else if e.loadedTypes[3] {
+	} else if e.loadedTypes[4] {
 		return nil, &NotFoundError{label: datastorage.Label}
 	}
 	return nil, &NotLoadedError{edge: "data_storage"}
@@ -155,7 +175,7 @@ func (e RequestEdges) DataStorageOrErr() (*DataStorage, error) {
 // ExecutionsOrErr returns the Executions value or an error if the edge
 // was not loaded in eager-loading.
 func (e RequestEdges) ExecutionsOrErr() ([]*RequestExecution, error) {
-	if e.loadedTypes[4] {
+	if e.loadedTypes[5] {
 		return e.Executions, nil
 	}
 	return nil, &NotLoadedError{edge: "executions"}
@@ -166,7 +186,7 @@ func (e RequestEdges) ExecutionsOrErr() ([]*RequestExecution, error) {
 func (e RequestEdges) ChannelOrErr() (*Channel, error) {
 	if e.Channel != nil {
 		return e.Channel, nil
-	} else if e.loadedTypes[5] {
+	} else if e.loadedTypes[6] {
 		return nil, &NotFoundError{label: channel.Label}
 	}
 	return nil, &NotLoadedError{edge: "channel"}
@@ -175,7 +195,7 @@ func (e RequestEdges) ChannelOrErr() (*Channel, error) {
 // UsageLogsOrErr returns the UsageLogs value or an error if the edge
 // was not loaded in eager-loading.
 func (e RequestEdges) UsageLogsOrErr() ([]*UsageLog, error) {
-	if e.loadedTypes[6] {
+	if e.loadedTypes[7] {
 		return e.UsageLogs, nil
 	}
 	return nil, &NotLoadedError{edge: "usage_logs"}
@@ -186,13 +206,13 @@ func (*Request) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case request.FieldRequestHeaders, request.FieldRequestBody, request.FieldResponseBody, request.FieldResponseChunks:
+		case request.FieldRequestHeaders, request.FieldRequestBody, request.FieldResponseHeaders, request.FieldResponseBody, request.FieldResponseChunks:
 			values[i] = new([]byte)
-		case request.FieldStream, request.FieldContentSaved:
+		case request.FieldRequestBodyChunked, request.FieldStream, request.FieldContentSaved:
 			values[i] = new(sql.NullBool)
-		case request.FieldID, request.FieldAPIKeyID, request.FieldProjectID, request.FieldTraceID, request.FieldDataStorageID, request.FieldChannelID, request.FieldMetricsLatencyMs, request.FieldMetricsFirstTokenLatencyMs, request.FieldMetricsReasoningDurationMs, request.FieldContentStorageID:
+		case request.FieldID, request.FieldAPIKeyID, request.FieldUserID, request.FieldProjectID, request.FieldTraceID, request.FieldDataStorageID, request.FieldChannelID, request.FieldMetricsLatencyMs, request.FieldMetricsFirstTokenLatencyMs, request.FieldMetricsReasoningDurationMs, request.FieldContentStorageID:
 			values[i] = new(sql.NullInt64)
-		case request.FieldSource, request.FieldModelID, request.FieldReasoningEffort, request.FieldFormat, request.FieldExternalID, request.FieldStatus, request.FieldClientIP, request.FieldContentStorageKey:
+		case request.FieldSource, request.FieldModelID, request.FieldReasoningEffort, request.FieldFormat, request.FieldExternalID, request.FieldStatus, request.FieldClientIP, request.FieldUserAgent, request.FieldContentStorageKey:
 			values[i] = new(sql.NullString)
 		case request.FieldCreatedAt, request.FieldUpdatedAt, request.FieldContentSavedAt:
 			values[i] = new(sql.NullTime)
@@ -234,6 +254,13 @@ func (_m *Request) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field api_key_id", values[i])
 			} else if value.Valid {
 				_m.APIKeyID = int(value.Int64)
+			}
+		case request.FieldUserID:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field user_id", values[i])
+			} else if value.Valid {
+				_m.UserID = new(int)
+				*_m.UserID = int(value.Int64)
 			}
 		case request.FieldProjectID:
 			if value, ok := values[i].(*sql.NullInt64); !ok {
@@ -293,6 +320,20 @@ func (_m *Request) assignValues(columns []string, values []any) error {
 					return fmt.Errorf("unmarshal field request_body: %w", err)
 				}
 			}
+		case request.FieldRequestBodyChunked:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field request_body_chunked", values[i])
+			} else if value.Valid {
+				_m.RequestBodyChunked = value.Bool
+			}
+		case request.FieldResponseHeaders:
+			if value, ok := values[i].(*[]byte); !ok {
+				return fmt.Errorf("unexpected type %T for field response_headers", values[i])
+			} else if value != nil && len(*value) > 0 {
+				if err := json.Unmarshal(*value, &_m.ResponseHeaders); err != nil {
+					return fmt.Errorf("unmarshal field response_headers: %w", err)
+				}
+			}
 		case request.FieldResponseBody:
 			if value, ok := values[i].(*[]byte); !ok {
 				return fmt.Errorf("unexpected type %T for field response_body", values[i])
@@ -338,6 +379,12 @@ func (_m *Request) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field client_ip", values[i])
 			} else if value.Valid {
 				_m.ClientIP = value.String
+			}
+		case request.FieldUserAgent:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field user_agent", values[i])
+			} else if value.Valid {
+				_m.UserAgent = value.String
 			}
 		case request.FieldMetricsLatencyMs:
 			if value, ok := values[i].(*sql.NullInt64); !ok {
@@ -398,6 +445,11 @@ func (_m *Request) assignValues(columns []string, values []any) error {
 // This includes values selected through modifiers, order, etc.
 func (_m *Request) Value(name string) (ent.Value, error) {
 	return _m.selectValues.Get(name)
+}
+
+// QueryRequestBodyChunks queries the "request_body_chunks" edge of the Request entity.
+func (_m *Request) QueryRequestBodyChunks() *RequestBodyChunkRefQuery {
+	return NewRequestClient(_m.config).QueryRequestBodyChunks(_m)
 }
 
 // QueryAPIKey queries the "api_key" edge of the Request entity.
@@ -467,6 +519,11 @@ func (_m *Request) String() string {
 	builder.WriteString("api_key_id=")
 	builder.WriteString(fmt.Sprintf("%v", _m.APIKeyID))
 	builder.WriteString(", ")
+	if v := _m.UserID; v != nil {
+		builder.WriteString("user_id=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
 	builder.WriteString("project_id=")
 	builder.WriteString(fmt.Sprintf("%v", _m.ProjectID))
 	builder.WriteString(", ")
@@ -494,6 +551,12 @@ func (_m *Request) String() string {
 	builder.WriteString("request_body=")
 	builder.WriteString(fmt.Sprintf("%v", _m.RequestBody))
 	builder.WriteString(", ")
+	builder.WriteString("request_body_chunked=")
+	builder.WriteString(fmt.Sprintf("%v", _m.RequestBodyChunked))
+	builder.WriteString(", ")
+	builder.WriteString("response_headers=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ResponseHeaders))
+	builder.WriteString(", ")
 	builder.WriteString("response_body=")
 	builder.WriteString(fmt.Sprintf("%v", _m.ResponseBody))
 	builder.WriteString(", ")
@@ -514,6 +577,9 @@ func (_m *Request) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("client_ip=")
 	builder.WriteString(_m.ClientIP)
+	builder.WriteString(", ")
+	builder.WriteString("user_agent=")
+	builder.WriteString(_m.UserAgent)
 	builder.WriteString(", ")
 	if v := _m.MetricsLatencyMs; v != nil {
 		builder.WriteString("metrics_latency_ms=")
@@ -549,6 +615,30 @@ func (_m *Request) String() string {
 	}
 	builder.WriteByte(')')
 	return builder.String()
+}
+
+// NamedRequestBodyChunks returns the RequestBodyChunks named value or an error if the edge was not
+// loaded in eager-loading with this name.
+func (_m *Request) NamedRequestBodyChunks(name string) ([]*RequestBodyChunkRef, error) {
+	if _m.Edges.namedRequestBodyChunks == nil {
+		return nil, &NotLoadedError{edge: name}
+	}
+	nodes, ok := _m.Edges.namedRequestBodyChunks[name]
+	if !ok {
+		return nil, &NotLoadedError{edge: name}
+	}
+	return nodes, nil
+}
+
+func (_m *Request) appendNamedRequestBodyChunks(name string, edges ...*RequestBodyChunkRef) {
+	if _m.Edges.namedRequestBodyChunks == nil {
+		_m.Edges.namedRequestBodyChunks = make(map[string][]*RequestBodyChunkRef)
+	}
+	if len(edges) == 0 {
+		_m.Edges.namedRequestBodyChunks[name] = []*RequestBodyChunkRef{}
+	} else {
+		_m.Edges.namedRequestBodyChunks[name] = append(_m.Edges.namedRequestBodyChunks[name], edges...)
+	}
 }
 
 // NamedExecutions returns the Executions named value or an error if the edge was not

@@ -1,34 +1,107 @@
-import {
-  IconLayoutDashboard,
-  IconPackages,
-  IconSettings,
-  IconUsers,
-  IconRobot,
-  IconShield,
-  IconKey,
-  IconActivity,
-  IconDatabase,
-  IconAB2,
-  IconBaselineDensityMedium,
-  IconAi,
-  IconNote,
-  IconChartBar,
-} from '@tabler/icons-react';
+import { useMemo } from 'react';
+import { useLocation } from '@tanstack/react-router';
+import { NAV_MODULE_DEFS, PLUGINS_NAV_GROUP_ID, resolveNavModule, type NavModuleId } from '@/config/nav-items';
+import { IconAppWindow } from '@tabler/icons-react';
 import { Command } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useAuthStore } from '@/stores/authStore';
+import { useSidebarPrefsStore } from '@/stores/sidebarPrefsStore';
 import { formatUserName, isCJKName } from '@/lib/utils';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { useRoutePermissions } from '@/hooks/useRoutePermissions';
 import { useMe } from '@/features/auth/data/auth';
-import { usePersonalProfile, personalPaths } from '@/features/personal/profile';
-import { type SidebarData, type NavGroup, type NavLink } from './components/layout/types';
+import { usePluginUIEntries } from '@/features/plugins/data/plugin-ui';
+import { resolvePluginTitle } from '@/features/plugins/plugin-ui';
+import { type SidebarData, type NavGroup, type NavLink, type NavModule } from './components/layout/types';
+
+// Translates the structural navigation definition into renderable modules.
+// Shared with the "customize menu" dialog so it can list the same items.
+export function useRawNavModules(): NavModule[] {
+  const { t } = useTranslation();
+
+  return useMemo(
+    () =>
+      NAV_MODULE_DEFS.map((module) => ({
+        id: module.id,
+        title: t(module.titleKey),
+        icon: module.icon,
+        groups: module.groups.map((group) => ({
+          id: group.id,
+          title: group.titleKey ? t(group.titleKey) : '',
+          items: group.items.map(
+            (item) =>
+              ({
+                title: t(item.titleKey),
+                url: item.url,
+                icon: item.icon,
+                mobileOnly: item.mobileOnly,
+              }) as NavLink
+          ),
+        })),
+      })),
+    [t]
+  );
+}
+
+// Removes hidden items and drops groups that become empty. Pure so it can be
+// unit tested without React.
+export function applyHiddenNavItems(groups: NavGroup[], hiddenItems: string[]): NavGroup[] {
+  if (hiddenItems.length === 0) {
+    return groups;
+  }
+
+  return groups
+    .map((group) => ({
+      ...group,
+      items: group.items.filter((item) => !('url' in item) || !hiddenItems.includes(item.url as string)),
+    }))
+    .filter((group) => group.items.length > 0);
+}
+
+// Appends plugin pages to the plugins group. The static group disappears when
+// the user cannot or chose not to see "Manage plugins", so it is recreated.
+export function mergePluginPages(groups: NavGroup[], pageItems: NavLink[], title: string): NavGroup[] {
+  const index = groups.findIndex((group) => group.id === PLUGINS_NAV_GROUP_ID);
+  if (index >= 0) {
+    return groups.map((group, i) => (i === index ? { ...group, items: [...group.items, ...pageItems] } : group));
+  }
+  return [...groups, { id: PLUGINS_NAV_GROUP_ID, title, items: pageItems }];
+}
+
+// The tab to highlight: the module owning the current route, otherwise the
+// module the user was last in, otherwise the first visible one.
+export function pickActiveModuleId(
+  visibleIds: NavModuleId[],
+  routeModuleId: NavModuleId | null,
+  lastModuleId: NavModuleId | null
+): NavModuleId | null {
+  if (routeModuleId && visibleIds.includes(routeModuleId)) {
+    return routeModuleId;
+  }
+  if (lastModuleId && visibleIds.includes(lastModuleId)) {
+    return lastModuleId;
+  }
+  return visibleIds[0] ?? null;
+}
+
+// First enabled link of a module, used as the landing page of its tab.
+// Mobile-only entries are a last resort.
+export function firstNavLink(module: NavModule): NavLink | undefined {
+  const links = module.groups
+    .flatMap((group) => group.items)
+    .filter((item): item is NavLink => !item.isDisabled && 'url' in item && !!item.url);
+  return links.find((link) => !link.mobileOnly) ?? links[0];
+}
 
 export function useSidebarData(): SidebarData {
-  const { data: profile } = usePersonalProfile();
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { user: authUser } = useAuthStore((state) => state.auth);
   const { data: meData } = useMe();
   const { filterNavGroups } = useRoutePermissions();
+  const hiddenItems = useSidebarPrefsStore((state) => state.hiddenItems);
+  const lastModuleId = useSidebarPrefsStore((state) => state.lastModuleId);
+  const pathname = useLocation({ select: (location) => location.pathname });
+  const isMobile = useIsMobile();
 
   // Use data from me query if available, otherwise fall back to auth store
   const user = meData || authUser;
@@ -63,150 +136,50 @@ export function useSidebarData(): SidebarData {
     return 'User';
   };
 
-  // 原始导航组配置
-  const rawNavGroups: NavGroup[] = [
-    {
-      title: t('sidebar.groups.admin'),
-      items: [
-        {
-          title: t('sidebar.items.dashboard'),
-          url: profile?.personalMode !== false ? '/dashboard' : '/',
-          icon: IconLayoutDashboard,
-        } as NavLink,
-        {
-          title: t('sidebar.items.projects'),
-          url: '/projects',
-          icon: IconPackages,
-        } as NavLink,
-        {
-          title: t('sidebar.items.channels'),
-          url: '/channels',
-          icon: IconAi,
-        } as NavLink,
-        {
-          title: t('sidebar.items.models'),
-          url: '/models',
-          icon: IconRobot,
-        } as NavLink,
-        {
-          title: t('sidebar.items.promptProtectionRules'),
-          url: '/prompt-protection-rules',
-          icon: IconShield,
-        } as NavLink,
-        {
-          title: t('sidebar.items.dataStorages'),
-          url: '/data-storages',
-          icon: IconDatabase,
-        } as NavLink,
-        {
-          title: t('sidebar.items.users'),
-          url: '/users',
-          icon: IconUsers,
-        } as NavLink,
-        {
-          title: t('sidebar.items.roles'),
-          url: '/roles',
-          icon: IconShield,
-        } as NavLink,
-        // {
-        //   title: 'Permission Demo',
-        //   url: '/permission-demo',
-        //   icon: IconSettings,
-        // } as NavLink,
-      ],
-    },
-    {
-      title: t('sidebar.groups.project'),
-      items: [
-        {
-          title: t('sidebar.items.apiKeys'),
-          url: '/project/api-keys',
-          icon: IconKey,
-        } as NavLink,
-        {
-          title: t('sidebar.items.prompts'),
-          url: '/project/prompts',
-          icon: IconNote,
-        } as NavLink,
-        {
-          title: t('sidebar.items.requests'),
-          url: '/project/requests',
-          icon: IconActivity,
-        } as NavLink,
-        {
-          title: t('sidebar.items.usageStats'),
-          url: '/project/usage-stats',
-          icon: IconChartBar,
-        } as NavLink,
-        // {
-        //   title: t('sidebar.items.usageLogs'),
-        //   url: '/project/usage-logs',
-        //   icon: IconActivityHeartbeat,
-        // } as NavLink,
-        {
-          title: t('sidebar.items.traces'),
-          url: '/project/traces',
-          icon: IconAB2,
-        } as NavLink,
-        {
-          title: t('sidebar.items.threads'),
-          url: '/project/threads',
-          icon: IconBaselineDensityMedium,
-        } as NavLink,
+  const rawNavModules = useRawNavModules();
+  const { data: pluginEntries } = usePluginUIEntries();
 
-        {
-          title: t('sidebar.items.users'),
-          url: '/project/users',
-          icon: IconUsers,
-        } as NavLink,
-        {
-          title: t('sidebar.items.roles'),
-          url: '/project/roles',
-          icon: IconShield,
-        } as NavLink,
-        {
-          title: t('sidebar.items.playground'),
-          url: '/project/playground',
-          icon: IconRobot,
-        } as NavLink,
-      ],
-    },
-    {
-      title: t('sidebar.groups.settings'),
-      items: [
-        {
-          title: t('sidebar.items.system'),
-          url: '/system',
-          icon: IconSettings,
-          mobileOnly: true,
-        } as NavLink,
-        // {
-        //   title: 'Account',
-        //   url: '/settings/account',
-        //   icon: IconTool,
-        // } as NavLink,
-        // {
-        //   title: 'Appearance',
-        //   url: '/settings/appearance',
-        //   icon: IconPalette,
-        // } as NavLink,
-        // {
-        //   title: 'Notifications',
-        //   url: '/settings/notifications',
-        //   icon: IconNotification,
-        // } as NavLink,
-      ],
-    },
-  ];
+  // Filter by permission first, then by the user's own visibility preferences.
+  // Plugin pages are added to the plugins module after that filter. They are
+  // not static nav items and they are not gated by route-permission.ts.
+  // Modules left without items are dropped so they get no header tab.
+  const modules = useMemo(() => {
+    const pages = pluginEntries?.pluginUIEntries.pages ?? [];
+    const pageItems = pages.map(
+      (page) =>
+        ({
+          title: resolvePluginTitle(page.title, i18n.language, page.key),
+          url: '/plugins/$pluginId/pages/$page',
+          params: { pluginId: page.pluginID, page: page.key },
+          matchPath: `/plugins/${page.pluginID}/pages/${page.key}`,
+          icon: IconAppWindow,
+          pluginBadge: page.badge,
+        }) as NavLink
+    );
 
-  // 使用权限过滤导航组
-  const personal = profile?.personalMode !== false;
-  const filteredNavGroups = filterNavGroups(rawNavGroups).map((group) => ({
-    ...group,
-    title: personal && group.title === t('sidebar.groups.project') ? '调用与记录' : group.title,
-    items: personal ? group.items.filter((item) => !('url' in item) || !personalPaths.has(item.url || '')) : group.items,
-  }));
-  if (user?.isOwner) filteredNavGroups[0]?.items.unshift({ title: '账号与额度', url: '/hub', icon: IconAi } as NavLink);
+    return rawNavModules
+      .map((module) => {
+        let groups = applyHiddenNavItems(filterNavGroups(module.groups), hiddenItems).filter((group) =>
+          group.items.some((item) => !item.isDisabled)
+        );
+        if (module.id === 'plugins' && pageItems.length > 0) {
+          groups = mergePluginPages(groups, pageItems, t('plugins.nav.group'));
+        }
+        return { ...module, groups };
+      })
+      // Mobile-only items stay in the data (the command menu lists them) but do
+      // not earn a module its tab on desktop.
+      .filter((module) =>
+        module.groups.some((group) => group.items.some((item) => !item.isDisabled && (isMobile || !(item as NavLink).mobileOnly)))
+      );
+  }, [filterNavGroups, rawNavModules, hiddenItems, isMobile, pluginEntries, i18n.language, t]);
+
+  const activeModuleId = pickActiveModuleId(
+    modules.map((module) => module.id),
+    resolveNavModule(pathname),
+    lastModuleId
+  );
+  const navGroups = modules.find((module) => module.id === activeModuleId)?.groups ?? [];
 
   return {
     user: {
@@ -223,6 +196,8 @@ export function useSidebarData(): SidebarData {
         // plan: t('sidebar.team.plan'),
       },
     ],
-    navGroups: filteredNavGroups,
+    modules,
+    activeModuleId,
+    navGroups,
   };
 }

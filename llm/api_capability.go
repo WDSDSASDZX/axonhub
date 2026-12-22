@@ -6,13 +6,17 @@ package llm
 func CapableAPIFormats(requestType RequestType) map[string]struct{} {
 	//nolint:exhaustive // Unknown request types have no dedicated capability set.
 	switch requestType {
+	case RequestTypeRealtime:
+		return map[string]struct{}{APIFormatQwenRealtimeWebSocket.String(): {}, APIFormatOpenAIRealtimeWebSocket.String(): {}}
 	case RequestTypeChat:
 		return map[string]struct{}{
-			APIFormatOpenAIChatCompletion.String(): {},
-			APIFormatOpenAIResponse.String():       {},
-			APIFormatAnthropicMessage.String():     {},
-			APIFormatGeminiContents.String():       {},
-			APIFormatOllamaChat.String():           {},
+			APIFormatOpenAIChatCompletion.String():    {},
+			APIFormatOpenAIResponse.String():          {},
+			APIFormatOpenAIResponseWebSocket.String(): {},
+			APIFormatAnthropicMessage.String():        {},
+			APIFormatGeminiContents.String():          {},
+			APIFormatGeminiInteractions.String():      {},
+			APIFormatOllamaChat.String():              {},
 		}
 	case RequestTypeCompact:
 		return map[string]struct{}{
@@ -36,11 +40,17 @@ func CapableAPIFormats(requestType RequestType) map[string]struct{} {
 		return map[string]struct{}{
 			APIFormatOpenAIAlphaSearch.String(): {},
 		}
+	case RequestTypeDecisions:
+		return map[string]struct{}{
+			APIFormatOpenAIDecisions.String(): {},
+		}
 	case RequestTypeImage:
 		return map[string]struct{}{
 			APIFormatOpenAIImageGeneration.String(): {},
 			APIFormatOpenAIImageEdit.String():       {},
 			APIFormatOpenAIImageVariation.String():  {},
+			APIFormatModelScopeImage.String():       {},
+			APIFormatGeminiInteractions.String():    {},
 		}
 	case RequestTypeRerank:
 		return map[string]struct{}{
@@ -48,9 +58,10 @@ func CapableAPIFormats(requestType RequestType) map[string]struct{} {
 		}
 	case RequestTypeVideo:
 		return map[string]struct{}{
-			APIFormatOpenAIVideo.String():   {},
-			APIFormatSeedanceVideo.String(): {},
-			APIFormatZenmuxVideo.String():   {},
+			APIFormatOpenAIVideo.String():        {},
+			APIFormatSeedanceVideo.String():      {},
+			APIFormatZenmuxVideo.String():        {},
+			APIFormatGeminiInteractions.String(): {},
 		}
 	case RequestTypeSpeech:
 		return map[string]struct{}{
@@ -63,6 +74,10 @@ func CapableAPIFormats(requestType RequestType) map[string]struct{} {
 	case RequestTypeTranslation:
 		return map[string]struct{}{
 			APIFormatOpenAITranslation.String(): {},
+		}
+	case RequestTypeSystemOne:
+		return map[string]struct{}{
+			APIFormatTypeSafeSystemOne.String(): {},
 		}
 	default:
 		return nil
@@ -83,6 +98,8 @@ func RequestTypeForModelType(modelType string) RequestType {
 		return RequestTypeImage
 	case "video_generation":
 		return RequestTypeVideo
+	case "systemone", "system_one":
+		return RequestTypeSystemOne
 	default:
 		return ""
 	}

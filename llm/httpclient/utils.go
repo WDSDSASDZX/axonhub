@@ -5,6 +5,7 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +16,10 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/samber/lo"
 )
+
+var maxRequestBodySize = 64 * 1024 * 1024
+
+var ErrRequestBodyTooLarge = errors.New("request body too large")
 
 func ReadHTTPRequest(rawReq *http.Request) (*Request, error) {
 	req := &Request{
@@ -27,10 +32,11 @@ func ReadHTTPRequest(rawReq *http.Request) (*Request, error) {
 		Auth:       &AuthConfig{},
 		RequestID:  "",
 		ClientIP:   getClientIP(rawReq),
+		UserAgent:  rawReq.UserAgent(),
 		RawRequest: rawReq,
 	}
 
-	body, err := io.ReadAll(rawReq.Body)
+	body, err := readLimited(rawReq.Body, maxRequestBodySize)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read request body: %w", err)
 	}
@@ -66,7 +72,7 @@ func decodeRequestBody(body []byte, headers http.Header) ([]byte, error) {
 		}
 		defer reader.Close()
 
-		decoded, err := io.ReadAll(reader)
+		decoded, err := readLimited(reader, maxRequestBodySize)
 		if err != nil {
 			return nil, fmt.Errorf("failed to decompress gzip body: %w", err)
 		}
@@ -79,7 +85,7 @@ func decodeRequestBody(body []byte, headers http.Header) ([]byte, error) {
 	case "deflate":
 		// RFC 7230/2616 defines "deflate" as zlib (RFC 1950), but many clients send
 		// raw DEFLATE (RFC 1951). Try zlib first, fall back to raw DEFLATE.
-		decoded, err := decodeZlibOrFlate(body)
+		decoded, err := decodeZlibOrFlate(body, maxRequestBodySize)
 		if err != nil {
 			return nil, fmt.Errorf("failed to decompress deflate body: %w", err)
 		}
@@ -90,15 +96,20 @@ func decodeRequestBody(body []byte, headers http.Header) ([]byte, error) {
 		return decoded, nil
 
 	case "zstd":
-		decoder, err := zstd.NewReader(nil)
+		decoder, err := zstd.NewReader(bytes.NewReader(body))
 		if err != nil {
 			return nil, fmt.Errorf("failed to create zstd decoder: %w", err)
 		}
 		defer decoder.Close()
 
-		decoded, err := decoder.DecodeAll(body, nil)
+		decoderReader := decoder.IOReadCloser()
+		decoded, err := readLimited(decoderReader, maxRequestBodySize)
+		closeErr := decoderReader.Close()
 		if err != nil {
 			return nil, fmt.Errorf("failed to decode zstd compressed body: %w", err)
+		}
+		if closeErr != nil {
+			return nil, fmt.Errorf("failed to close zstd decoder: %w", closeErr)
 		}
 
 		headers.Del("Content-Encoding")
@@ -111,16 +122,27 @@ func decodeRequestBody(body []byte, headers http.Header) ([]byte, error) {
 	}
 }
 
-func decodeZlibOrFlate(body []byte) ([]byte, error) {
+func decodeZlibOrFlate(body []byte, maxSize int) ([]byte, error) {
 	reader, err := zlib.NewReader(bytes.NewReader(body))
 	if err == nil {
 		defer reader.Close()
-		return io.ReadAll(reader)
+		return readLimited(reader, maxSize)
 	}
 
 	flateReader := flate.NewReader(bytes.NewReader(body))
 	defer flateReader.Close()
-	return io.ReadAll(flateReader)
+	return readLimited(flateReader, maxSize)
+}
+
+func readLimited(r io.Reader, maxSize int) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, int64(maxSize)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxSize {
+		return nil, ErrRequestBodyTooLarge
+	}
+	return body, nil
 }
 
 func getClientIP(req *http.Request) string {
@@ -192,10 +214,14 @@ var blockedHeaders = map[string]bool{
 	"X-Forwarded-Server": true,
 
 	// Browser-only / hop-by-hop-ish headers that should not be forwarded to upstream.
-	"Accept-Language":    true,
-	"Dnt":                true,
-	"Origin":             true,
-	"Referer":            true,
+	"Accept-Language": true,
+	"Dnt":             true,
+	"Origin":          true,
+	"Referer":         true,
+	// NOTE: Http-Referer is deliberately NOT blocked here. It is the header
+	// OpenRouter-style channels use for app attribution, so blocking it globally
+	// would silently disable that feature. Channels that must not leak client
+	// fingerprint headers (e.g. codex) scrub it themselves.
 	"Sec-Fetch-Dest":     true,
 	"Sec-Fetch-Mode":     true,
 	"Sec-Fetch-Site":     true,
@@ -204,8 +230,14 @@ var blockedHeaders = map[string]bool{
 	"Sec-Ch-Ua-Mobile":   true,
 	"Sec-Ch-Ua-Platform": true,
 
-	// AxonHub customized headers that should not be forwarded to upstream to avoid recognition.
-	// NOTE: user customized trace/thread headers will be sent to upstream.
+	// User-Agent identifies the inbound client. Merging it into the outbound
+	// request would clobber a provider-required UA set by the outbound
+	// transformer (e.g. GitHubCopilotChat on Copilot channels) before any
+	// policy layer runs; explicit pass-through owns client-UA forwarding.
+	"User-Agent": true,
+
+	// AxonHub's internal headers are excluded from default inbound auto-merge.
+	// Client-defined trace/thread headers using non-Ah prefixes remain eligible for pass-through.
 	"Ah-Trace-Id":  true,
 	"Ah-Thread-Id": true,
 
@@ -214,11 +246,12 @@ var blockedHeaders = map[string]bool{
 	"X-Initiator": true,
 }
 
-// blockedHeaderPrefixes lists header prefixes that should not be forwarded to upstream.
-// For example, Cloudflare adds Cf-* and Cdn-* headers that can cause upstream providers to reject requests.
+// blockedHeaderPrefixes lists prefixes excluded from the default inbound auto-merge.
+// Explicit outbound channel headers are handled separately.
 var blockedHeaderPrefixes = []string{
 	"Cf-",
 	"Cdn-",
+	"Ah-",
 }
 
 // isBlockedHeader checks whether a header (in canonical form) should be blocked from forwarding.
@@ -269,7 +302,19 @@ func MergeInboundRequest(dest, src *Request) *Request {
 		return dest
 	}
 
-	dest.Headers = MergeHTTPHeaders(dest.Headers, src.Headers)
+	srcHeaders := src.Headers
+	if dest.SkipInboundHeaderFilter != nil && len(srcHeaders) > 0 {
+		filtered := make(http.Header, len(srcHeaders))
+		for k, v := range srcHeaders {
+			if dest.SkipInboundHeaderFilter(http.CanonicalHeaderKey(k)) {
+				continue
+			}
+			filtered[k] = v
+		}
+		srcHeaders = filtered
+	}
+
+	dest.Headers = MergeHTTPHeaders(dest.Headers, srcHeaders)
 
 	if !dest.SkipInboundQueryMerge {
 		dest.Query = MergeHTTPQuery(dest.Query, src.Query)
@@ -335,19 +380,27 @@ func FinalizeAuthHeaders(req *Request) (*Request, error) {
 // Otherwise, it overwrites the destination header with the source values.
 // Blocked, sensitive, and library-managed headers are not merged.
 func MergeHTTPHeaders(dest, src http.Header) http.Header {
+	if len(src) == 0 {
+		return dest
+	}
+	if dest == nil {
+		dest = make(http.Header)
+	}
+
 	for k, v := range src {
-		if IsSensitiveHeader(k) || libManagedHeaders[k] || isBlockedHeader(k) {
+		canonicalKey := http.CanonicalHeaderKey(k)
+		if IsSensitiveHeader(canonicalKey) || libManagedHeaders[canonicalKey] || isBlockedHeader(canonicalKey) {
 			continue
 		}
 
-		if mergeWithAppendHeaders[k] {
-			if existingValues, ok := dest[k]; ok {
-				dest[k] = lo.Uniq(append(existingValues, v...))
+		if mergeWithAppendHeaders[canonicalKey] {
+			if existingValues, ok := dest[canonicalKey]; ok {
+				dest[canonicalKey] = lo.Uniq(append(existingValues, v...))
 			} else {
-				dest[k] = v
+				dest[canonicalKey] = v
 			}
 		} else {
-			dest[k] = v
+			dest[canonicalKey] = v
 		}
 	}
 

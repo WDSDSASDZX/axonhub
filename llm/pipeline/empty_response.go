@@ -8,7 +8,7 @@ import (
 
 // ErrEmptyResponse indicates the response contains no meaningful content.
 // This error triggers channel retry when empty response detection is enabled.
-var ErrEmptyResponse = errors.New("empty response detected")
+var ErrEmptyResponse = llm.ErrEmptyResponse
 
 // ErrStreamFirstEventTimeout indicates a streaming response did not produce the first event in time.
 var ErrStreamFirstEventTimeout = errors.New("stream first event timeout")
@@ -61,7 +61,12 @@ func hasMessageContent(msg *llm.Message) bool {
 		return true
 	}
 
-	if msg.Audio != nil {
+	// An audio-only assistant message carries no text, tool call or reasoning, so
+	// without this it looks empty and triggers a retry of a response the upstream
+	// already produced and billed. Only audio that actually carries bytes or a
+	// transcript counts; a present-but-empty audio object stays empty, matching the
+	// speech guards above.
+	if msg.Audio != nil && (msg.Audio.Data != "" || msg.Audio.Transcript != "") {
 		return true
 	}
 
@@ -126,6 +131,14 @@ func hasResponseContent(resp *llm.Response) bool {
 		return true
 	}
 
+	if resp.SystemOne != nil && len(resp.SystemOne.Answers) > 0 {
+		return true
+	}
+
+	if resp.Decisions != nil && len(resp.Decisions.Answers) > 0 {
+		return true
+	}
+
 	if resp.Completion != nil {
 		for _, choice := range resp.Completion.Choices {
 			if choice.Text != "" {
@@ -135,6 +148,13 @@ func hasResponseContent(resp *llm.Response) bool {
 	}
 
 	for _, choice := range resp.Choices {
+		// A moderation block is a protocol-legal terminal result even when the
+		// provider returns no assistant text. Treating it as empty would retry a
+		// request the upstream already refused.
+		if choice.FinishReason != nil && *choice.FinishReason == "content_filter" {
+			return true
+		}
+
 		if hasMessageContent(choice.Delta) || hasMessageContent(choice.Message) {
 			return true
 		}

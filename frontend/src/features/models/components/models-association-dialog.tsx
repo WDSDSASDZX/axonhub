@@ -26,15 +26,20 @@ import { useModels } from '../context/models-context';
 import { useQueryModelChannelConnections, ModelAssociationInput, ModelChannelConnection } from '../data/models';
 import { useUpdateModel } from '../data/models';
 import { ModelAssociation, normalizeModelRoutingPolicyValue } from '../data/schema';
+import {
+  MAX_ASSOCIATION_PRIORITY,
+  associationPrioritySchema,
+  hasInvalidAssociationPriority,
+  nextAssociationPriority,
+} from '../data/association-priority';
 import { toast } from 'sonner';
 import { ChannelModelsList } from './channel-models-list';
-
-const MAX_ASSOCIATION_PRIORITY = 10;
 
 const requestFormatConditionOptions = [
   'openai/chat_completions',
   'openai/completions',
   'openai/responses',
+  'openai/realtime',
   'openai/responses_compact',
   'openai/image_generation',
   'openai/image_edit',
@@ -43,16 +48,19 @@ const requestFormatConditionOptions = [
   'openai/video',
   'openai/moderations',
   'openai/alpha_search',
+  'openai/decisions',
   'openai/audio_speech',
   'openai/audio_transcriptions',
   'openai/audio_translations',
   'anthropic/messages',
   'gemini/contents',
+  'gemini/interactions',
   'gemini/embeddings',
   'aisdk/text',
   'aisdk/datastream',
   'jina/rerank',
   'jina/embeddings',
+  'typesafe/systemone',
   'ollama/chat',
   'seedance/video',
 ] as const;
@@ -108,6 +116,16 @@ const whenFilterFields: FilterBuilderField[] = [
       value: format,
       label: format,
     })),
+  },
+  {
+    value: 'reasoning_effort',
+    label: 'Reasoning effort',
+    type: 'string',
+    placeholder: 'e.g. high, xhigh, max',
+    operators: [
+      { value: 'eq', label: '= Equals' },
+      { value: 'ne', label: '!= Not equal' },
+    ],
   },
   {
     value: 'daily_time',
@@ -292,7 +310,10 @@ function validateWhenConditionNode(
       path: [...path, 'value'],
     });
   }
-  if ((condition.field === 'request_format' || condition.field === 'daily_time') && typeof condition.value !== 'string') {
+  if (
+    (condition.field === 'request_format' || condition.field === 'reasoning_effort' || condition.field === 'daily_time') &&
+    typeof condition.value !== 'string'
+  ) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       message: 'Value must be text',
@@ -363,7 +384,7 @@ const associationFormSchema = z.object({
     .array(
       z.object({
         type: z.enum(['channel_model', 'channel_regex', 'model', 'regex', 'channel_tags_model', 'channel_tags_regex']),
-        priority: z.number().min(0, 'Priority must be at least 0').max(MAX_ASSOCIATION_PRIORITY, `Priority cannot exceed ${MAX_ASSOCIATION_PRIORITY}`),
+        priority: associationPrioritySchema,
         disabled: z.boolean().default(false),
         whenEnabled: z.boolean().default(false),
         whenCondition: z.custom<FilterBuilderGroupListValue>().default(DEFAULT_WHEN_CONDITION),
@@ -438,6 +459,7 @@ type ChannelOption = {
   label: string;
   type: string;
   status: string;
+  orderingWeight: number;
   tags: string[];
   allModelEntries: Array<{ requestModel: string; actualModel: string; source: string }>;
 };
@@ -654,7 +676,7 @@ function buildDeveloperChannelPreview(associations: AssociationFormRow[], channe
   const seen = new Set<number>();
   const connections: ModelChannelConnection[] = [];
 
-  const addChannel = (channel: ChannelOption) => {
+  const addChannel = (channel: ChannelOption, priority: number) => {
     if (seen.has(channel.value)) {
       return;
     }
@@ -666,8 +688,10 @@ function buildDeveloperChannelPreview(associations: AssociationFormRow[], channe
         name: channel.label,
         type: channel.type,
         status: channel.status,
+        orderingWeight: channel.orderingWeight,
       },
       models: [],
+      priority,
     });
   };
 
@@ -679,7 +703,7 @@ function buildDeveloperChannelPreview(associations: AssociationFormRow[], channe
     if (assoc.type === 'channel_model' && assoc.channelId) {
       const channel = channelOptions.find((item) => item.value === assoc.channelId);
       if (channel) {
-        addChannel(channel);
+        addChannel(channel, assoc.priority);
       }
       return;
     }
@@ -687,7 +711,7 @@ function buildDeveloperChannelPreview(associations: AssociationFormRow[], channe
     if (assoc.type === 'channel_tags_model' && assoc.channelTags && assoc.channelTags.length > 0) {
       channelOptions
         .filter((channel) => assoc.channelTags?.some((tag) => channel.tags.includes(tag)))
-        .forEach(addChannel);
+        .forEach((channel) => addChannel(channel, assoc.priority));
     }
   });
 
@@ -738,6 +762,7 @@ export function ModelsAssociationDialog() {
       label: edge.node.name,
       type: edge.node.type,
       status: edge.node.status,
+      orderingWeight: edge.node.orderingWeight,
       tags: edge.node.tags || [],
       allModelEntries: edge.node.allModelEntries || [],
     }));
@@ -786,6 +811,18 @@ export function ModelsAssociationDialog() {
   // Serialize to string for stable comparison in debounce
   const associationsString = JSON.stringify(watchedAssociations);
   const debouncedAssociationsString = useDebounce(associationsString, 500);
+  const debouncedPriorities = useDebounce(
+    JSON.stringify(watchedAssociations.map((assoc) => assoc.priority ?? null)),
+    500
+  );
+  const debouncedAssociations = useMemo(() => {
+    try {
+      const rows: AssociationFormRow[] = JSON.parse(debouncedAssociationsString) || [];
+      return { rows, hasInvalidPriority: hasInvalidAssociationPriority(JSON.parse(debouncedPriorities) || []) };
+    } catch {
+      return { rows: [], hasInvalidPriority: true };
+    }
+  }, [debouncedAssociationsString, debouncedPriorities]);
 
   // Query connections when associations change
   useEffect(() => {
@@ -794,41 +831,49 @@ export function ModelsAssociationDialog() {
       return;
     }
 
-    let debouncedAssociations: AssociationFormRow[];
-    try {
-      debouncedAssociations = JSON.parse(debouncedAssociationsString) || [];
-    } catch {
-      setConnections([]);
+    const { rows, hasInvalidPriority } = debouncedAssociations;
+
+    // A fractional or out-of-range priority is rejected by the GraphQL Int input,
+    // so the preview stays on the last valid result until the input is corrected.
+    if (hasInvalidPriority) {
       return;
     }
 
+    let cancelled = false;
     const fetchConnections = async () => {
       try {
         if (isDeveloperMode) {
-          setConnections(buildDeveloperChannelPreview(debouncedAssociations, channelOptions));
+          setConnections(buildDeveloperChannelPreview(rows, channelOptions));
           return;
         }
 
         const inheritedInputs = inheritedAssociations.map((assoc) => modelAssociationToInput(assoc, currentRow?.modelID));
-        const formInputs = sortAssociationsByPriority(debouncedAssociations)
+        const formInputs = sortAssociationsByPriority(rows)
           .map((assoc) => formAssociationToInput(assoc))
           .filter((item): item is ModelAssociationInput => item !== undefined);
         const associations = sortAssociationsByPriority([...formInputs, ...inheritedInputs]);
 
         if (associations.length > 0) {
           const result = await queryConnections(associations);
-          setConnections(result);
+          if (!cancelled) {
+            setConnections(result);
+          }
         } else {
           setConnections([]);
         }
       } catch (error) {
-        toast.error(t('common.errors.loadFailed'));
-        setConnections([]);
+        if (!cancelled) {
+          toast.error(t('common.errors.loadFailed'));
+          setConnections([]);
+        }
       }
     };
 
     fetchConnections();
-  }, [channelOptions, currentRow?.modelID, debouncedAssociationsString, inheritedAssociations, isOpen, isDeveloperMode, queryConnections]);
+    return () => {
+      cancelled = true;
+    };
+  }, [channelOptions, currentRow?.modelID, debouncedAssociations, inheritedAssociations, isOpen, isDeveloperMode, queryConnections]);
 
   useEffect(() => {
     if (isOpen) {
@@ -905,14 +950,11 @@ export function ModelsAssociationDialog() {
   const handleAddAssociation = useCallback(() => {
     if (fields.length >= 10) return;
 
-    // Get the priority of the last rule (highest priority)
     const currentAssociations = form.getValues('associations') || [];
-    const lastPriority =
-      currentAssociations.length > 0 ? Math.max(...currentAssociations.map((a) => a.priority ?? 0)) : 0;
 
     append({
       type: 'channel_model',
-      priority: lastPriority,
+      priority: nextAssociationPriority(currentAssociations.map((a) => a.priority)),
       disabled: false,
       whenEnabled: false,
       whenCondition: DEFAULT_WHEN_CONDITION,
@@ -936,7 +978,7 @@ export function ModelsAssociationDialog() {
 
   return (
     <Dialog open={isOpen} onOpenChange={handleClose}>
-      <DialogContent ref={dialogContentRef} className='flex h-[90vh] max-h-[800px] flex-col w-full max-w-full sm:max-w-6xl'>
+      <DialogContent ref={dialogContentRef} className='flex h-[90vh] max-h-[800px] flex-col w-full max-w-full overflow-hidden sm:max-w-6xl'>
         <DialogHeader className='shrink-0 text-left'>
           <DialogTitle className='text-lg sm:text-xl'>
             {isDeveloperMode ? t('models.dialogs.developerAssociation.title') : t('models.dialogs.association.title')}
@@ -1128,6 +1170,7 @@ export function ModelsAssociationDialog() {
               <p className='text-muted-foreground text-xs'>
                 {isDeveloperMode ? t('models.dialogs.developerAssociation.previewDescription') : t('models.dialogs.association.previewDescription')}
               </p>
+              <p className='text-muted-foreground text-xs'>{t('models.dialogs.association.routingHint')}</p>
               <Input
                 placeholder={t('models.dialogs.association.filterByChannel')}
                 value={channelFilter}
@@ -1148,7 +1191,7 @@ export function ModelsAssociationDialog() {
           </div>
         </div>
 
-        <DialogFooter className='shrink-0 border-t pt-4 flex flex-col sm:flex-row gap-2 sm:gap-0 sm:justify-end'>
+        <DialogFooter pinned divided>
           <Button type='button' variant='outline' onClick={handleClose} className='w-full sm:w-auto'>
             {t('common.buttons.cancel')}
           </Button>
@@ -1418,12 +1461,19 @@ function AssociationRow({ index, form, isDeveloperMode, channelOptions, allModel
                   min={0}
                   max={MAX_ASSOCIATION_PRIORITY}
                   {...field}
-                  value={field.value ?? 0}
-                  onChange={(e) => field.onChange(Math.max(0, Math.min(MAX_ASSOCIATION_PRIORITY, Number(e.target.value) || 0)))}
+                  value={field.value ?? ''}
+                  onChange={(e) => {
+                    // Keep the raw input so the schema reports out-of-range values instead of clamping them.
+                    // An empty input becomes null (not undefined) so react-hook-form does not fall back to the default value.
+                    field.onChange(e.target.value ? Number(e.target.value) : null);
+                    // The form only validates on submit, but Save is disabled while invalid, so surface the error now.
+                    void form.trigger(field.name);
+                  }}
                   className='h-10 sm:h-9 text-center [-moz-appearance:textfield] [&::-webkit-inner-spin-button]:m-0 [&::-webkit-inner-spin-button]:hidden [&::-webkit-inner-spin-button]:appearance-none'
                   placeholder='0'
                 />
               </FormControl>
+              <FormMessage />
             </FormItem>
           )}
         />

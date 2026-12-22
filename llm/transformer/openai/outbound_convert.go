@@ -45,9 +45,9 @@ func RequestFromLLM(ctx context.Context, r *llm.Request, reasoningField Reasonin
 		Verbosity:           r.Verbosity,
 	}
 
-	if ctx != nil && lo.FromPtr(req.PromptCacheKey) == "" {
+	if ctx != nil && req.PromptCacheKey == nil {
 		if sessionID, ok := shared.GetSessionID(ctx); ok && sessionID != "" {
-			req.PromptCacheKey = lo.ToPtr(sessionID)
+			req.PromptCacheKey = lo.ToPtr(shared.ClampGeneratedPromptCacheKey(sessionID))
 		}
 	}
 
@@ -86,19 +86,7 @@ func RequestFromLLM(ctx context.Context, r *llm.Request, reasoningField Reasonin
 	})
 
 	// Convert ToolChoice
-	if r.ToolChoice != nil {
-		req.ToolChoice = &ToolChoice{
-			ToolChoice: r.ToolChoice.ToolChoice,
-		}
-		if r.ToolChoice.NamedToolChoice != nil {
-			req.ToolChoice.NamedToolChoice = &NamedToolChoice{
-				Type: r.ToolChoice.NamedToolChoice.Type,
-				Function: ToolFunction{
-					Name: r.ToolChoice.NamedToolChoice.Function.Name,
-				},
-			}
-		}
-	}
+	req.ToolChoice = ToolChoiceFromLLM(r.ToolChoice)
 
 	// Convert ResponseFormat
 	if r.ResponseFormat != nil {
@@ -109,7 +97,11 @@ func RequestFromLLM(ctx context.Context, r *llm.Request, reasoningField Reasonin
 	}
 
 	if len(req.Tools) == 0 {
+		// Some upstreams reject parallel_tool_calls and tool_choice when no
+		// tools are sent. Omitting tool_choice is equivalent to the default
+		// "auto", so drop both.
 		req.ParallelToolCalls = nil
+		req.ToolChoice = nil
 	}
 
 	return req
@@ -187,6 +179,21 @@ func MessageFromLLM(m llm.Message) Message {
 	return MessageFromLLMWithConfig(m, ReasoningFieldAll)
 }
 
+// IsCodexBootstrapToolName reports whether name is a standalone tool-output
+// notification emitted by Codex Desktop's turn/start, Goal, or companion-page flows.
+func IsCodexBootstrapToolName(name string) bool {
+	if strings.HasPrefix(name, "codex_apps_") {
+		return true
+	}
+
+	switch name {
+	case "automation_update", "create_thread", "goal_objective", "send_message_to_thread":
+		return true
+	default:
+		return false
+	}
+}
+
 // MessageFromLLMWithConfig creates OpenAI Message from unified llm.Message with reasoning field configuration.
 func MessageFromLLMWithConfig(m llm.Message, reasoningField ReasoningField) Message {
 	var reasoningContent, reasoning *string
@@ -237,6 +244,14 @@ func MessageFromLLMWithConfig(m llm.Message, reasoningField ReasoningField) Mess
 		Reasoning:        reasoning,
 	}
 
+	// Codex Desktop uses standalone named outputs as turn bootstrap messages.
+	// Chat Completions cannot represent them as tool messages without a call ID.
+	if msg.Role == "tool" && strings.TrimSpace(lo.FromPtr(msg.ToolCallID)) == "" &&
+		IsCodexBootstrapToolName(lo.FromPtr(m.ToolCallName)) {
+		msg.Role = "user"
+		msg.ToolCallID = nil
+	}
+
 	if m.Audio != nil {
 		msg.Audio = &OutputAudio{
 			ID:         m.Audio.ID,
@@ -256,13 +271,16 @@ func MessageFromLLMWithConfig(m llm.Message, reasoningField ReasoningField) Mess
 		})
 	}
 
-	// An assistant turn that only requests tool calls has no content to send, and
-	// a message whose parts were all filtered out (e.g. compaction) is left with an
-	// empty part list. Both cases would reach the wire as a missing or null content
-	// field, which the OpenAI spec permits but stricter OpenAI-compatible upstreams
-	// reject because their schema only accepts a string or an array. Normalize to an
-	// empty string, which every implementation accepts and OpenAI treats as no content.
-	if len(msg.ToolCalls) > 0 && msg.Content.Content == nil && len(msg.Content.MultipleContent) == 0 {
+	// An assistant turn may carry only reasoning (a thinking-only turn echoed back by
+	// the client) or only tool calls, and a message whose parts were all filtered out
+	// (e.g. compaction) is left with an empty part list. Each of those would reach the
+	// wire as a missing or null content field. The OpenAI spec permits that, but
+	// stricter OpenAI-compatible upstreams reject the message because their schema
+	// requires 'content' or 'tool_calls' (llama.cpp/common_chat rejects an assistant
+	// message that only has reasoning_content). Normalize to an empty string, which
+	// every implementation accepts and OpenAI treats as no content.
+	hasContent := msg.Content.Content != nil || len(msg.Content.MultipleContent) > 0
+	if !hasContent && (msg.Role == "assistant" || len(msg.ToolCalls) > 0) {
 		msg.Content = MessageContent{Content: lo.ToPtr("")}
 	}
 
@@ -387,6 +405,37 @@ func normalizeContentPartType(partType string) string {
 	}
 }
 
+// ToolChoiceFromLLM creates OpenAI ToolChoice from unified llm.ToolChoice.
+func ToolChoiceFromLLM(tc *llm.ToolChoice) *ToolChoice {
+	if tc == nil {
+		return nil
+	}
+
+	choice := &ToolChoice{ToolChoice: tc.ToolChoice}
+
+	if tc.NamedToolChoice != nil {
+		choice.NamedToolChoice = &NamedToolChoice{
+			Type:     tc.NamedToolChoice.Type,
+			Function: ToolFunction{Name: tc.NamedToolChoice.Function.Name},
+		}
+
+		// An allowed_tools choice nests its mode and tool subset; the plain
+		// named shape would emit an empty function name and silently lift the
+		// caller's restriction.
+		if tc.NamedToolChoice.Type == "allowed_tools" {
+			choice.ToolChoice = nil
+			choice.AllowedTools = &AllowedTools{
+				Mode: tc.ToolChoice,
+				Tools: lo.Map(tc.Tools, func(o llm.ToolOption, _ int) NamedToolChoice {
+					return NamedToolChoice{Type: o.Type, Function: ToolFunction{Name: o.Name}}
+				}),
+			}
+		}
+	}
+
+	return choice
+}
+
 // ToolFromLLM creates OpenAI Tool from unified llm.Tool.
 func ToolFromLLM(t llm.Tool) Tool {
 	return Tool{
@@ -418,6 +467,10 @@ func ToolCallFromLLM(tc llm.ToolCall) ToolCall {
 				ThoughtSignature: raw,
 			},
 		}
+	}
+
+	if drop, _ := tc.TransformerMetadata[TransformerMetadataKeyMistralDropIndex].(bool); drop {
+		toolCall.DropIndex = true
 	}
 
 	return toolCall
@@ -468,11 +521,24 @@ func (r *Response) ToLLMResponse() *llm.Response {
 	return resp
 }
 
+// normalizeUpstreamFinishReason maps OpenAI-compatible provider aliases at the
+// upstream decode boundary. Zai/Zhipu use the word "sensitive" for a moderation
+// block; downstream code only knows the standard "content_filter" terminal.
+func normalizeUpstreamFinishReason(reason *string) *string {
+	if reason == nil || *reason != "sensitive" {
+		return reason
+	}
+
+	normalized := "content_filter"
+
+	return &normalized
+}
+
 // ToLLMChoice converts OpenAI Choice to unified llm.Choice.
 func (c Choice) ToLLMChoice() llm.Choice {
 	choice := llm.Choice{
 		Index:        c.Index,
-		FinishReason: c.FinishReason,
+		FinishReason: normalizeUpstreamFinishReason(c.FinishReason),
 	}
 
 	if c.Message != nil {
@@ -485,24 +551,31 @@ func (c Choice) ToLLMChoice() llm.Choice {
 		choice.Delta = &delta
 	}
 
-	if c.Logprobs != nil {
-		choice.Logprobs = &llm.LogprobsContent{
-			Content: lo.Map(c.Logprobs.Content, func(t TokenLogprob, _ int) llm.TokenLogprob {
-				return llm.TokenLogprob{
-					Token:   t.Token,
-					Logprob: t.Logprob,
-					Bytes:   t.Bytes,
-					TopLogprobs: lo.Map(t.TopLogprobs, func(tl TopLogprob, _ int) llm.TopLogprob {
-						return llm.TopLogprob{
-							Token:   tl.Token,
-							Logprob: tl.Logprob,
-							Bytes:   tl.Bytes,
-						}
-					}),
-				}
-			}),
-		}
-	}
+	choice.Logprobs = toLLMLogprobs(c.Logprobs)
 
 	return choice
+}
+
+// toLLMLogprobs converts OpenAI Logprobs to unified llm.LogprobsContent.
+func toLLMLogprobs(lp *Logprobs) *llm.LogprobsContent {
+	if lp == nil {
+		return nil
+	}
+
+	return &llm.LogprobsContent{
+		Content: lo.Map(lp.Content, func(t TokenLogprob, _ int) llm.TokenLogprob {
+			return llm.TokenLogprob{
+				Token:   t.Token,
+				Logprob: t.Logprob,
+				Bytes:   t.Bytes,
+				TopLogprobs: lo.Map(t.TopLogprobs, func(tl TopLogprob, _ int) llm.TopLogprob {
+					return llm.TopLogprob{
+						Token:   tl.Token,
+						Logprob: tl.Logprob,
+						Bytes:   tl.Bytes,
+					}
+				}),
+			}
+		}),
+	}
 }

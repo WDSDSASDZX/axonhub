@@ -25,7 +25,6 @@ import (
 	"github.com/looplj/axonhub/internal/ent/request"
 	"github.com/looplj/axonhub/internal/ent/requestexecution"
 	"github.com/looplj/axonhub/internal/ent/role"
-	"github.com/looplj/axonhub/internal/ent/system"
 	"github.com/looplj/axonhub/internal/ent/thread"
 	"github.com/looplj/axonhub/internal/ent/trace"
 	"github.com/looplj/axonhub/internal/ent/usagelog"
@@ -84,21 +83,6 @@ type APIKeyWhereInput struct {
 	ProjectIDNEQ   *int  `json:"projectIDNEQ,omitempty"`
 	ProjectIDIn    []int `json:"projectIDIn,omitempty"`
 	ProjectIDNotIn []int `json:"projectIDNotIn,omitempty"`
-
-	// "key" field predicates.
-	Key             *string  `json:"key,omitempty"`
-	KeyNEQ          *string  `json:"keyNEQ,omitempty"`
-	KeyIn           []string `json:"keyIn,omitempty"`
-	KeyNotIn        []string `json:"keyNotIn,omitempty"`
-	KeyGT           *string  `json:"keyGT,omitempty"`
-	KeyGTE          *string  `json:"keyGTE,omitempty"`
-	KeyLT           *string  `json:"keyLT,omitempty"`
-	KeyLTE          *string  `json:"keyLTE,omitempty"`
-	KeyContains     *string  `json:"keyContains,omitempty"`
-	KeyHasPrefix    *string  `json:"keyHasPrefix,omitempty"`
-	KeyHasSuffix    *string  `json:"keyHasSuffix,omitempty"`
-	KeyEqualFold    *string  `json:"keyEqualFold,omitempty"`
-	KeyContainsFold *string  `json:"keyContainsFold,omitempty"`
 
 	// "name" field predicates.
 	Name             *string  `json:"name,omitempty"`
@@ -312,45 +296,6 @@ func (i *APIKeyWhereInput) P() (predicate.APIKey, error) {
 	}
 	if len(i.ProjectIDNotIn) > 0 {
 		predicates = append(predicates, apikey.ProjectIDNotIn(i.ProjectIDNotIn...))
-	}
-	if i.Key != nil {
-		predicates = append(predicates, apikey.KeyEQ(*i.Key))
-	}
-	if i.KeyNEQ != nil {
-		predicates = append(predicates, apikey.KeyNEQ(*i.KeyNEQ))
-	}
-	if len(i.KeyIn) > 0 {
-		predicates = append(predicates, apikey.KeyIn(i.KeyIn...))
-	}
-	if len(i.KeyNotIn) > 0 {
-		predicates = append(predicates, apikey.KeyNotIn(i.KeyNotIn...))
-	}
-	if i.KeyGT != nil {
-		predicates = append(predicates, apikey.KeyGT(*i.KeyGT))
-	}
-	if i.KeyGTE != nil {
-		predicates = append(predicates, apikey.KeyGTE(*i.KeyGTE))
-	}
-	if i.KeyLT != nil {
-		predicates = append(predicates, apikey.KeyLT(*i.KeyLT))
-	}
-	if i.KeyLTE != nil {
-		predicates = append(predicates, apikey.KeyLTE(*i.KeyLTE))
-	}
-	if i.KeyContains != nil {
-		predicates = append(predicates, apikey.KeyContains(*i.KeyContains))
-	}
-	if i.KeyHasPrefix != nil {
-		predicates = append(predicates, apikey.KeyHasPrefix(*i.KeyHasPrefix))
-	}
-	if i.KeyHasSuffix != nil {
-		predicates = append(predicates, apikey.KeyHasSuffix(*i.KeyHasSuffix))
-	}
-	if i.KeyEqualFold != nil {
-		predicates = append(predicates, apikey.KeyEqualFold(*i.KeyEqualFold))
-	}
-	if i.KeyContainsFold != nil {
-		predicates = append(predicates, apikey.KeyContainsFold(*i.KeyContainsFold))
 	}
 	if i.Name != nil {
 		predicates = append(predicates, apikey.NameEQ(*i.Name))
@@ -976,6 +921,18 @@ type ChannelWhereInput struct {
 	AutoDisabledAtIsNil  bool        `json:"autoDisabledAtIsNil,omitempty"`
 	AutoDisabledAtNotNil bool        `json:"autoDisabledAtNotNil,omitempty"`
 
+	// "auto_disable_expires_at" field predicates.
+	AutoDisableExpiresAt       *time.Time  `json:"autoDisableExpiresAt,omitempty"`
+	AutoDisableExpiresAtNEQ    *time.Time  `json:"autoDisableExpiresAtNEQ,omitempty"`
+	AutoDisableExpiresAtIn     []time.Time `json:"autoDisableExpiresAtIn,omitempty"`
+	AutoDisableExpiresAtNotIn  []time.Time `json:"autoDisableExpiresAtNotIn,omitempty"`
+	AutoDisableExpiresAtGT     *time.Time  `json:"autoDisableExpiresAtGT,omitempty"`
+	AutoDisableExpiresAtGTE    *time.Time  `json:"autoDisableExpiresAtGTE,omitempty"`
+	AutoDisableExpiresAtLT     *time.Time  `json:"autoDisableExpiresAtLT,omitempty"`
+	AutoDisableExpiresAtLTE    *time.Time  `json:"autoDisableExpiresAtLTE,omitempty"`
+	AutoDisableExpiresAtIsNil  bool        `json:"autoDisableExpiresAtIsNil,omitempty"`
+	AutoDisableExpiresAtNotNil bool        `json:"autoDisableExpiresAtNotNil,omitempty"`
+
 	// "remark" field predicates.
 	Remark             *string  `json:"remark,omitempty"`
 	RemarkNEQ          *string  `json:"remarkNEQ,omitempty"`
@@ -1457,6 +1414,36 @@ func (i *ChannelWhereInput) P() (predicate.Channel, error) {
 	}
 	if i.AutoDisabledAtNotNil {
 		predicates = append(predicates, channel.AutoDisabledAtNotNil())
+	}
+	if i.AutoDisableExpiresAt != nil {
+		predicates = append(predicates, channel.AutoDisableExpiresAtEQ(*i.AutoDisableExpiresAt))
+	}
+	if i.AutoDisableExpiresAtNEQ != nil {
+		predicates = append(predicates, channel.AutoDisableExpiresAtNEQ(*i.AutoDisableExpiresAtNEQ))
+	}
+	if len(i.AutoDisableExpiresAtIn) > 0 {
+		predicates = append(predicates, channel.AutoDisableExpiresAtIn(i.AutoDisableExpiresAtIn...))
+	}
+	if len(i.AutoDisableExpiresAtNotIn) > 0 {
+		predicates = append(predicates, channel.AutoDisableExpiresAtNotIn(i.AutoDisableExpiresAtNotIn...))
+	}
+	if i.AutoDisableExpiresAtGT != nil {
+		predicates = append(predicates, channel.AutoDisableExpiresAtGT(*i.AutoDisableExpiresAtGT))
+	}
+	if i.AutoDisableExpiresAtGTE != nil {
+		predicates = append(predicates, channel.AutoDisableExpiresAtGTE(*i.AutoDisableExpiresAtGTE))
+	}
+	if i.AutoDisableExpiresAtLT != nil {
+		predicates = append(predicates, channel.AutoDisableExpiresAtLT(*i.AutoDisableExpiresAtLT))
+	}
+	if i.AutoDisableExpiresAtLTE != nil {
+		predicates = append(predicates, channel.AutoDisableExpiresAtLTE(*i.AutoDisableExpiresAtLTE))
+	}
+	if i.AutoDisableExpiresAtIsNil {
+		predicates = append(predicates, channel.AutoDisableExpiresAtIsNil())
+	}
+	if i.AutoDisableExpiresAtNotNil {
+		predicates = append(predicates, channel.AutoDisableExpiresAtNotNil())
 	}
 	if i.Remark != nil {
 		predicates = append(predicates, channel.RemarkEQ(*i.Remark))
@@ -6664,6 +6651,21 @@ type RequestWhereInput struct {
 	ClientIPEqualFold    *string  `json:"clientIPEqualFold,omitempty"`
 	ClientIPContainsFold *string  `json:"clientIPContainsFold,omitempty"`
 
+	// "user_agent" field predicates.
+	UserAgent             *string  `json:"userAgent,omitempty"`
+	UserAgentNEQ          *string  `json:"userAgentNEQ,omitempty"`
+	UserAgentIn           []string `json:"userAgentIn,omitempty"`
+	UserAgentNotIn        []string `json:"userAgentNotIn,omitempty"`
+	UserAgentGT           *string  `json:"userAgentGT,omitempty"`
+	UserAgentGTE          *string  `json:"userAgentGTE,omitempty"`
+	UserAgentLT           *string  `json:"userAgentLT,omitempty"`
+	UserAgentLTE          *string  `json:"userAgentLTE,omitempty"`
+	UserAgentContains     *string  `json:"userAgentContains,omitempty"`
+	UserAgentHasPrefix    *string  `json:"userAgentHasPrefix,omitempty"`
+	UserAgentHasSuffix    *string  `json:"userAgentHasSuffix,omitempty"`
+	UserAgentEqualFold    *string  `json:"userAgentEqualFold,omitempty"`
+	UserAgentContainsFold *string  `json:"userAgentContainsFold,omitempty"`
+
 	// "metrics_latency_ms" field predicates.
 	MetricsLatencyMs       *int64  `json:"metricsLatencyMs,omitempty"`
 	MetricsLatencyMsNEQ    *int64  `json:"metricsLatencyMsNEQ,omitempty"`
@@ -7238,6 +7240,45 @@ func (i *RequestWhereInput) P() (predicate.Request, error) {
 	if i.ClientIPContainsFold != nil {
 		predicates = append(predicates, request.ClientIPContainsFold(*i.ClientIPContainsFold))
 	}
+	if i.UserAgent != nil {
+		predicates = append(predicates, request.UserAgentEQ(*i.UserAgent))
+	}
+	if i.UserAgentNEQ != nil {
+		predicates = append(predicates, request.UserAgentNEQ(*i.UserAgentNEQ))
+	}
+	if len(i.UserAgentIn) > 0 {
+		predicates = append(predicates, request.UserAgentIn(i.UserAgentIn...))
+	}
+	if len(i.UserAgentNotIn) > 0 {
+		predicates = append(predicates, request.UserAgentNotIn(i.UserAgentNotIn...))
+	}
+	if i.UserAgentGT != nil {
+		predicates = append(predicates, request.UserAgentGT(*i.UserAgentGT))
+	}
+	if i.UserAgentGTE != nil {
+		predicates = append(predicates, request.UserAgentGTE(*i.UserAgentGTE))
+	}
+	if i.UserAgentLT != nil {
+		predicates = append(predicates, request.UserAgentLT(*i.UserAgentLT))
+	}
+	if i.UserAgentLTE != nil {
+		predicates = append(predicates, request.UserAgentLTE(*i.UserAgentLTE))
+	}
+	if i.UserAgentContains != nil {
+		predicates = append(predicates, request.UserAgentContains(*i.UserAgentContains))
+	}
+	if i.UserAgentHasPrefix != nil {
+		predicates = append(predicates, request.UserAgentHasPrefix(*i.UserAgentHasPrefix))
+	}
+	if i.UserAgentHasSuffix != nil {
+		predicates = append(predicates, request.UserAgentHasSuffix(*i.UserAgentHasSuffix))
+	}
+	if i.UserAgentEqualFold != nil {
+		predicates = append(predicates, request.UserAgentEqualFold(*i.UserAgentEqualFold))
+	}
+	if i.UserAgentContainsFold != nil {
+		predicates = append(predicates, request.UserAgentContainsFold(*i.UserAgentContainsFold))
+	}
 	if i.MetricsLatencyMs != nil {
 		predicates = append(predicates, request.MetricsLatencyMsEQ(*i.MetricsLatencyMs))
 	}
@@ -7676,6 +7717,23 @@ type RequestExecutionWhereInput struct {
 	ModelIDHasSuffix    *string  `json:"modelIDHasSuffix,omitempty"`
 	ModelIDEqualFold    *string  `json:"modelIDEqualFold,omitempty"`
 	ModelIDContainsFold *string  `json:"modelIDContainsFold,omitempty"`
+
+	// "upstream_model_id" field predicates.
+	UpstreamModelID             *string  `json:"upstreamModelID,omitempty"`
+	UpstreamModelIDNEQ          *string  `json:"upstreamModelIDNEQ,omitempty"`
+	UpstreamModelIDIn           []string `json:"upstreamModelIDIn,omitempty"`
+	UpstreamModelIDNotIn        []string `json:"upstreamModelIDNotIn,omitempty"`
+	UpstreamModelIDGT           *string  `json:"upstreamModelIDGT,omitempty"`
+	UpstreamModelIDGTE          *string  `json:"upstreamModelIDGTE,omitempty"`
+	UpstreamModelIDLT           *string  `json:"upstreamModelIDLT,omitempty"`
+	UpstreamModelIDLTE          *string  `json:"upstreamModelIDLTE,omitempty"`
+	UpstreamModelIDContains     *string  `json:"upstreamModelIDContains,omitempty"`
+	UpstreamModelIDHasPrefix    *string  `json:"upstreamModelIDHasPrefix,omitempty"`
+	UpstreamModelIDHasSuffix    *string  `json:"upstreamModelIDHasSuffix,omitempty"`
+	UpstreamModelIDIsNil        bool     `json:"upstreamModelIDIsNil,omitempty"`
+	UpstreamModelIDNotNil       bool     `json:"upstreamModelIDNotNil,omitempty"`
+	UpstreamModelIDEqualFold    *string  `json:"upstreamModelIDEqualFold,omitempty"`
+	UpstreamModelIDContainsFold *string  `json:"upstreamModelIDContainsFold,omitempty"`
 
 	// "format" field predicates.
 	Format             *string  `json:"format,omitempty"`
@@ -8116,6 +8174,51 @@ func (i *RequestExecutionWhereInput) P() (predicate.RequestExecution, error) {
 	}
 	if i.ModelIDContainsFold != nil {
 		predicates = append(predicates, requestexecution.ModelIDContainsFold(*i.ModelIDContainsFold))
+	}
+	if i.UpstreamModelID != nil {
+		predicates = append(predicates, requestexecution.UpstreamModelIDEQ(*i.UpstreamModelID))
+	}
+	if i.UpstreamModelIDNEQ != nil {
+		predicates = append(predicates, requestexecution.UpstreamModelIDNEQ(*i.UpstreamModelIDNEQ))
+	}
+	if len(i.UpstreamModelIDIn) > 0 {
+		predicates = append(predicates, requestexecution.UpstreamModelIDIn(i.UpstreamModelIDIn...))
+	}
+	if len(i.UpstreamModelIDNotIn) > 0 {
+		predicates = append(predicates, requestexecution.UpstreamModelIDNotIn(i.UpstreamModelIDNotIn...))
+	}
+	if i.UpstreamModelIDGT != nil {
+		predicates = append(predicates, requestexecution.UpstreamModelIDGT(*i.UpstreamModelIDGT))
+	}
+	if i.UpstreamModelIDGTE != nil {
+		predicates = append(predicates, requestexecution.UpstreamModelIDGTE(*i.UpstreamModelIDGTE))
+	}
+	if i.UpstreamModelIDLT != nil {
+		predicates = append(predicates, requestexecution.UpstreamModelIDLT(*i.UpstreamModelIDLT))
+	}
+	if i.UpstreamModelIDLTE != nil {
+		predicates = append(predicates, requestexecution.UpstreamModelIDLTE(*i.UpstreamModelIDLTE))
+	}
+	if i.UpstreamModelIDContains != nil {
+		predicates = append(predicates, requestexecution.UpstreamModelIDContains(*i.UpstreamModelIDContains))
+	}
+	if i.UpstreamModelIDHasPrefix != nil {
+		predicates = append(predicates, requestexecution.UpstreamModelIDHasPrefix(*i.UpstreamModelIDHasPrefix))
+	}
+	if i.UpstreamModelIDHasSuffix != nil {
+		predicates = append(predicates, requestexecution.UpstreamModelIDHasSuffix(*i.UpstreamModelIDHasSuffix))
+	}
+	if i.UpstreamModelIDIsNil {
+		predicates = append(predicates, requestexecution.UpstreamModelIDIsNil())
+	}
+	if i.UpstreamModelIDNotNil {
+		predicates = append(predicates, requestexecution.UpstreamModelIDNotNil())
+	}
+	if i.UpstreamModelIDEqualFold != nil {
+		predicates = append(predicates, requestexecution.UpstreamModelIDEqualFold(*i.UpstreamModelIDEqualFold))
+	}
+	if i.UpstreamModelIDContainsFold != nil {
+		predicates = append(predicates, requestexecution.UpstreamModelIDContainsFold(*i.UpstreamModelIDContainsFold))
 	}
 	if i.Format != nil {
 		predicates = append(predicates, requestexecution.FormatEQ(*i.Format))
@@ -8856,306 +8959,6 @@ func (i *RoleWhereInput) P() (predicate.Role, error) {
 	}
 }
 
-// SystemWhereInput represents a where input for filtering System queries.
-type SystemWhereInput struct {
-	Predicates []predicate.System  `json:"-"`
-	Not        *SystemWhereInput   `json:"not,omitempty"`
-	Or         []*SystemWhereInput `json:"or,omitempty"`
-	And        []*SystemWhereInput `json:"and,omitempty"`
-
-	// "id" field predicates.
-	ID      *int  `json:"id,omitempty"`
-	IDNEQ   *int  `json:"idNEQ,omitempty"`
-	IDIn    []int `json:"idIn,omitempty"`
-	IDNotIn []int `json:"idNotIn,omitempty"`
-	IDGT    *int  `json:"idGT,omitempty"`
-	IDGTE   *int  `json:"idGTE,omitempty"`
-	IDLT    *int  `json:"idLT,omitempty"`
-	IDLTE   *int  `json:"idLTE,omitempty"`
-
-	// "created_at" field predicates.
-	CreatedAt      *time.Time  `json:"createdAt,omitempty"`
-	CreatedAtNEQ   *time.Time  `json:"createdAtNEQ,omitempty"`
-	CreatedAtIn    []time.Time `json:"createdAtIn,omitempty"`
-	CreatedAtNotIn []time.Time `json:"createdAtNotIn,omitempty"`
-	CreatedAtGT    *time.Time  `json:"createdAtGT,omitempty"`
-	CreatedAtGTE   *time.Time  `json:"createdAtGTE,omitempty"`
-	CreatedAtLT    *time.Time  `json:"createdAtLT,omitempty"`
-	CreatedAtLTE   *time.Time  `json:"createdAtLTE,omitempty"`
-
-	// "updated_at" field predicates.
-	UpdatedAt      *time.Time  `json:"updatedAt,omitempty"`
-	UpdatedAtNEQ   *time.Time  `json:"updatedAtNEQ,omitempty"`
-	UpdatedAtIn    []time.Time `json:"updatedAtIn,omitempty"`
-	UpdatedAtNotIn []time.Time `json:"updatedAtNotIn,omitempty"`
-	UpdatedAtGT    *time.Time  `json:"updatedAtGT,omitempty"`
-	UpdatedAtGTE   *time.Time  `json:"updatedAtGTE,omitempty"`
-	UpdatedAtLT    *time.Time  `json:"updatedAtLT,omitempty"`
-	UpdatedAtLTE   *time.Time  `json:"updatedAtLTE,omitempty"`
-
-	// "key" field predicates.
-	Key             *string  `json:"key,omitempty"`
-	KeyNEQ          *string  `json:"keyNEQ,omitempty"`
-	KeyIn           []string `json:"keyIn,omitempty"`
-	KeyNotIn        []string `json:"keyNotIn,omitempty"`
-	KeyGT           *string  `json:"keyGT,omitempty"`
-	KeyGTE          *string  `json:"keyGTE,omitempty"`
-	KeyLT           *string  `json:"keyLT,omitempty"`
-	KeyLTE          *string  `json:"keyLTE,omitempty"`
-	KeyContains     *string  `json:"keyContains,omitempty"`
-	KeyHasPrefix    *string  `json:"keyHasPrefix,omitempty"`
-	KeyHasSuffix    *string  `json:"keyHasSuffix,omitempty"`
-	KeyEqualFold    *string  `json:"keyEqualFold,omitempty"`
-	KeyContainsFold *string  `json:"keyContainsFold,omitempty"`
-
-	// "value" field predicates.
-	Value             *string  `json:"value,omitempty"`
-	ValueNEQ          *string  `json:"valueNEQ,omitempty"`
-	ValueIn           []string `json:"valueIn,omitempty"`
-	ValueNotIn        []string `json:"valueNotIn,omitempty"`
-	ValueGT           *string  `json:"valueGT,omitempty"`
-	ValueGTE          *string  `json:"valueGTE,omitempty"`
-	ValueLT           *string  `json:"valueLT,omitempty"`
-	ValueLTE          *string  `json:"valueLTE,omitempty"`
-	ValueContains     *string  `json:"valueContains,omitempty"`
-	ValueHasPrefix    *string  `json:"valueHasPrefix,omitempty"`
-	ValueHasSuffix    *string  `json:"valueHasSuffix,omitempty"`
-	ValueEqualFold    *string  `json:"valueEqualFold,omitempty"`
-	ValueContainsFold *string  `json:"valueContainsFold,omitempty"`
-}
-
-// AddPredicates adds custom predicates to the where input to be used during the filtering phase.
-func (i *SystemWhereInput) AddPredicates(predicates ...predicate.System) {
-	i.Predicates = append(i.Predicates, predicates...)
-}
-
-// Filter applies the SystemWhereInput filter on the SystemQuery builder.
-func (i *SystemWhereInput) Filter(q *SystemQuery) (*SystemQuery, error) {
-	if i == nil {
-		return q, nil
-	}
-	p, err := i.P()
-	if err != nil {
-		if err == ErrEmptySystemWhereInput {
-			return q, nil
-		}
-		return nil, err
-	}
-	return q.Where(p), nil
-}
-
-// ErrEmptySystemWhereInput is returned in case the SystemWhereInput is empty.
-var ErrEmptySystemWhereInput = errors.New("ent: empty predicate SystemWhereInput")
-
-// P returns a predicate for filtering systems.
-// An error is returned if the input is empty or invalid.
-func (i *SystemWhereInput) P() (predicate.System, error) {
-	var predicates []predicate.System
-	if i.Not != nil {
-		p, err := i.Not.P()
-		if err != nil {
-			return nil, fmt.Errorf("%w: field 'not'", err)
-		}
-		predicates = append(predicates, system.Not(p))
-	}
-	switch n := len(i.Or); {
-	case n == 1:
-		p, err := i.Or[0].P()
-		if err != nil {
-			return nil, fmt.Errorf("%w: field 'or'", err)
-		}
-		predicates = append(predicates, p)
-	case n > 1:
-		or := make([]predicate.System, 0, n)
-		for _, w := range i.Or {
-			p, err := w.P()
-			if err != nil {
-				return nil, fmt.Errorf("%w: field 'or'", err)
-			}
-			or = append(or, p)
-		}
-		predicates = append(predicates, system.Or(or...))
-	}
-	switch n := len(i.And); {
-	case n == 1:
-		p, err := i.And[0].P()
-		if err != nil {
-			return nil, fmt.Errorf("%w: field 'and'", err)
-		}
-		predicates = append(predicates, p)
-	case n > 1:
-		and := make([]predicate.System, 0, n)
-		for _, w := range i.And {
-			p, err := w.P()
-			if err != nil {
-				return nil, fmt.Errorf("%w: field 'and'", err)
-			}
-			and = append(and, p)
-		}
-		predicates = append(predicates, system.And(and...))
-	}
-	predicates = append(predicates, i.Predicates...)
-	if i.ID != nil {
-		predicates = append(predicates, system.IDEQ(*i.ID))
-	}
-	if i.IDNEQ != nil {
-		predicates = append(predicates, system.IDNEQ(*i.IDNEQ))
-	}
-	if len(i.IDIn) > 0 {
-		predicates = append(predicates, system.IDIn(i.IDIn...))
-	}
-	if len(i.IDNotIn) > 0 {
-		predicates = append(predicates, system.IDNotIn(i.IDNotIn...))
-	}
-	if i.IDGT != nil {
-		predicates = append(predicates, system.IDGT(*i.IDGT))
-	}
-	if i.IDGTE != nil {
-		predicates = append(predicates, system.IDGTE(*i.IDGTE))
-	}
-	if i.IDLT != nil {
-		predicates = append(predicates, system.IDLT(*i.IDLT))
-	}
-	if i.IDLTE != nil {
-		predicates = append(predicates, system.IDLTE(*i.IDLTE))
-	}
-	if i.CreatedAt != nil {
-		predicates = append(predicates, system.CreatedAtEQ(*i.CreatedAt))
-	}
-	if i.CreatedAtNEQ != nil {
-		predicates = append(predicates, system.CreatedAtNEQ(*i.CreatedAtNEQ))
-	}
-	if len(i.CreatedAtIn) > 0 {
-		predicates = append(predicates, system.CreatedAtIn(i.CreatedAtIn...))
-	}
-	if len(i.CreatedAtNotIn) > 0 {
-		predicates = append(predicates, system.CreatedAtNotIn(i.CreatedAtNotIn...))
-	}
-	if i.CreatedAtGT != nil {
-		predicates = append(predicates, system.CreatedAtGT(*i.CreatedAtGT))
-	}
-	if i.CreatedAtGTE != nil {
-		predicates = append(predicates, system.CreatedAtGTE(*i.CreatedAtGTE))
-	}
-	if i.CreatedAtLT != nil {
-		predicates = append(predicates, system.CreatedAtLT(*i.CreatedAtLT))
-	}
-	if i.CreatedAtLTE != nil {
-		predicates = append(predicates, system.CreatedAtLTE(*i.CreatedAtLTE))
-	}
-	if i.UpdatedAt != nil {
-		predicates = append(predicates, system.UpdatedAtEQ(*i.UpdatedAt))
-	}
-	if i.UpdatedAtNEQ != nil {
-		predicates = append(predicates, system.UpdatedAtNEQ(*i.UpdatedAtNEQ))
-	}
-	if len(i.UpdatedAtIn) > 0 {
-		predicates = append(predicates, system.UpdatedAtIn(i.UpdatedAtIn...))
-	}
-	if len(i.UpdatedAtNotIn) > 0 {
-		predicates = append(predicates, system.UpdatedAtNotIn(i.UpdatedAtNotIn...))
-	}
-	if i.UpdatedAtGT != nil {
-		predicates = append(predicates, system.UpdatedAtGT(*i.UpdatedAtGT))
-	}
-	if i.UpdatedAtGTE != nil {
-		predicates = append(predicates, system.UpdatedAtGTE(*i.UpdatedAtGTE))
-	}
-	if i.UpdatedAtLT != nil {
-		predicates = append(predicates, system.UpdatedAtLT(*i.UpdatedAtLT))
-	}
-	if i.UpdatedAtLTE != nil {
-		predicates = append(predicates, system.UpdatedAtLTE(*i.UpdatedAtLTE))
-	}
-	if i.Key != nil {
-		predicates = append(predicates, system.KeyEQ(*i.Key))
-	}
-	if i.KeyNEQ != nil {
-		predicates = append(predicates, system.KeyNEQ(*i.KeyNEQ))
-	}
-	if len(i.KeyIn) > 0 {
-		predicates = append(predicates, system.KeyIn(i.KeyIn...))
-	}
-	if len(i.KeyNotIn) > 0 {
-		predicates = append(predicates, system.KeyNotIn(i.KeyNotIn...))
-	}
-	if i.KeyGT != nil {
-		predicates = append(predicates, system.KeyGT(*i.KeyGT))
-	}
-	if i.KeyGTE != nil {
-		predicates = append(predicates, system.KeyGTE(*i.KeyGTE))
-	}
-	if i.KeyLT != nil {
-		predicates = append(predicates, system.KeyLT(*i.KeyLT))
-	}
-	if i.KeyLTE != nil {
-		predicates = append(predicates, system.KeyLTE(*i.KeyLTE))
-	}
-	if i.KeyContains != nil {
-		predicates = append(predicates, system.KeyContains(*i.KeyContains))
-	}
-	if i.KeyHasPrefix != nil {
-		predicates = append(predicates, system.KeyHasPrefix(*i.KeyHasPrefix))
-	}
-	if i.KeyHasSuffix != nil {
-		predicates = append(predicates, system.KeyHasSuffix(*i.KeyHasSuffix))
-	}
-	if i.KeyEqualFold != nil {
-		predicates = append(predicates, system.KeyEqualFold(*i.KeyEqualFold))
-	}
-	if i.KeyContainsFold != nil {
-		predicates = append(predicates, system.KeyContainsFold(*i.KeyContainsFold))
-	}
-	if i.Value != nil {
-		predicates = append(predicates, system.ValueEQ(*i.Value))
-	}
-	if i.ValueNEQ != nil {
-		predicates = append(predicates, system.ValueNEQ(*i.ValueNEQ))
-	}
-	if len(i.ValueIn) > 0 {
-		predicates = append(predicates, system.ValueIn(i.ValueIn...))
-	}
-	if len(i.ValueNotIn) > 0 {
-		predicates = append(predicates, system.ValueNotIn(i.ValueNotIn...))
-	}
-	if i.ValueGT != nil {
-		predicates = append(predicates, system.ValueGT(*i.ValueGT))
-	}
-	if i.ValueGTE != nil {
-		predicates = append(predicates, system.ValueGTE(*i.ValueGTE))
-	}
-	if i.ValueLT != nil {
-		predicates = append(predicates, system.ValueLT(*i.ValueLT))
-	}
-	if i.ValueLTE != nil {
-		predicates = append(predicates, system.ValueLTE(*i.ValueLTE))
-	}
-	if i.ValueContains != nil {
-		predicates = append(predicates, system.ValueContains(*i.ValueContains))
-	}
-	if i.ValueHasPrefix != nil {
-		predicates = append(predicates, system.ValueHasPrefix(*i.ValueHasPrefix))
-	}
-	if i.ValueHasSuffix != nil {
-		predicates = append(predicates, system.ValueHasSuffix(*i.ValueHasSuffix))
-	}
-	if i.ValueEqualFold != nil {
-		predicates = append(predicates, system.ValueEqualFold(*i.ValueEqualFold))
-	}
-	if i.ValueContainsFold != nil {
-		predicates = append(predicates, system.ValueContainsFold(*i.ValueContainsFold))
-	}
-
-	switch len(predicates) {
-	case 0:
-		return nil, ErrEmptySystemWhereInput
-	case 1:
-		return predicates[0], nil
-	default:
-		return system.And(predicates...), nil
-	}
-}
-
 // ThreadWhereInput represents a where input for filtering Thread queries.
 type ThreadWhereInput struct {
 	Predicates []predicate.Thread  `json:"-"`
@@ -9554,6 +9357,16 @@ type TraceWhereInput struct {
 	StatusIn    []trace.Status `json:"statusIn,omitempty"`
 	StatusNotIn []trace.Status `json:"statusNotIn,omitempty"`
 
+	// "last_request_at" field predicates.
+	LastRequestAt      *time.Time  `json:"lastRequestAt,omitempty"`
+	LastRequestAtNEQ   *time.Time  `json:"lastRequestAtNEQ,omitempty"`
+	LastRequestAtIn    []time.Time `json:"lastRequestAtIn,omitempty"`
+	LastRequestAtNotIn []time.Time `json:"lastRequestAtNotIn,omitempty"`
+	LastRequestAtGT    *time.Time  `json:"lastRequestAtGT,omitempty"`
+	LastRequestAtGTE   *time.Time  `json:"lastRequestAtGTE,omitempty"`
+	LastRequestAtLT    *time.Time  `json:"lastRequestAtLT,omitempty"`
+	LastRequestAtLTE   *time.Time  `json:"lastRequestAtLTE,omitempty"`
+
 	// "project" edge predicates.
 	HasProject     *bool                `json:"hasProject,omitempty"`
 	HasProjectWith []*ProjectWhereInput `json:"hasProjectWith,omitempty"`
@@ -9790,6 +9603,30 @@ func (i *TraceWhereInput) P() (predicate.Trace, error) {
 	}
 	if len(i.StatusNotIn) > 0 {
 		predicates = append(predicates, trace.StatusNotIn(i.StatusNotIn...))
+	}
+	if i.LastRequestAt != nil {
+		predicates = append(predicates, trace.LastRequestAtEQ(*i.LastRequestAt))
+	}
+	if i.LastRequestAtNEQ != nil {
+		predicates = append(predicates, trace.LastRequestAtNEQ(*i.LastRequestAtNEQ))
+	}
+	if len(i.LastRequestAtIn) > 0 {
+		predicates = append(predicates, trace.LastRequestAtIn(i.LastRequestAtIn...))
+	}
+	if len(i.LastRequestAtNotIn) > 0 {
+		predicates = append(predicates, trace.LastRequestAtNotIn(i.LastRequestAtNotIn...))
+	}
+	if i.LastRequestAtGT != nil {
+		predicates = append(predicates, trace.LastRequestAtGT(*i.LastRequestAtGT))
+	}
+	if i.LastRequestAtGTE != nil {
+		predicates = append(predicates, trace.LastRequestAtGTE(*i.LastRequestAtGTE))
+	}
+	if i.LastRequestAtLT != nil {
+		predicates = append(predicates, trace.LastRequestAtLT(*i.LastRequestAtLT))
+	}
+	if i.LastRequestAtLTE != nil {
+		predicates = append(predicates, trace.LastRequestAtLTE(*i.LastRequestAtLTE))
 	}
 
 	if i.HasProject != nil {

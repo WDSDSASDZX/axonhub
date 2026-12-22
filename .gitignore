@@ -8,6 +8,7 @@
 !*.*
 !Makefile
 !LICENSE
+!/NOTICE
 !Dockerfile
 !VERSION
 
@@ -106,7 +107,7 @@ bun.lock
 
 # Task files
 # tasks.json
-# tasks/ 
+# tasks/
 
 .kiro
 openspec
@@ -133,6 +134,8 @@ config.yml
 internal/server/static/dist/*
 !internal/server/static/dist/.gitkeep
 *.b64
+*.axplugin
+__pycache__/
 coverage.out
 *.test
 *.backup
@@ -161,7 +164,8 @@ locales_backup
 config.schema.json
 *.db-shm
 *.db-wal
-*.agent/summary
+.agents/summary
+/.agents/local/
 .factory
 .omo/
 .omc/
@@ -169,16 +173,12 @@ config.schema.json
 .ace-tool/
 .omx/
 deploy_dev.sh
-# local build caches
-data/personal/
-.env.personal
-.env.*
-**/__pycache__/
-.venv/
-.pytest_cache/
-.ruff_cache/
-personal/__pycache__/
-personal/**/__pycache__/
-output/playwright/
-.gocache/
-.gomodcache/
+
+# mygo update signing key. The public key lives in cmd/axonhub-desktop/mygo.config.ts.
+mygo-update.key
+
+docs/superpowers/
+docs/superpowers/**
+superpowers/
+superpowers/**
+build/**

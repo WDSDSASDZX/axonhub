@@ -1,18 +1,30 @@
 package gql
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/99designs/gqlgen/graphql/handler"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
 
 	"github.com/looplj/axonhub/internal/authz"
+	"github.com/looplj/axonhub/internal/contexts"
 	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/ent/enttest"
+	"github.com/looplj/axonhub/internal/ent/request"
 	"github.com/looplj/axonhub/internal/objects"
 	"github.com/looplj/axonhub/internal/pkg/xcache"
 	"github.com/looplj/axonhub/internal/server/biz"
+	"github.com/looplj/axonhub/internal/server/gc"
 )
 
 func setupTestSystemMutationResolver(t *testing.T) (*mutationResolver, context.Context, *ent.Client) {
@@ -29,6 +41,130 @@ func setupTestSystemMutationResolver(t *testing.T) (*mutationResolver, context.C
 
 	resolver := &mutationResolver{&Resolver{systemService: systemService}}
 	return resolver, ctx, client
+}
+
+func TestStoragePolicyDiscardBase64MediaGraphQL(t *testing.T) {
+	resolver, ctx, client := setupTestSystemMutationResolver(t)
+	defer client.Close()
+
+	_, err := client.System.Create().SetKey(biz.SystemKeyStoragePolicy).
+		SetValue(`{"store_request_body":true}`).Save(ctx)
+	require.NoError(t, err)
+
+	server := handler.NewDefaultServer(NewExecutableSchema(Config{Resolvers: resolver.Resolver}))
+	query := `query { storagePolicy { storeRequestBody discardBase64Media } }`
+	for _, step := range []struct {
+		name     string
+		query    string
+		expected string
+	}{
+		{"legacy value defaults to false", query, `{"data":{"storagePolicy":{"storeRequestBody":true,"discardBase64Media":false}}}`},
+		{"enable", `mutation { updateStoragePolicy(input:{storeRequestBody:true,discardBase64Media:true}) }`, `{"data":{"updateStoragePolicy":true}}`},
+		{"enabled value round trips", query, `{"data":{"storagePolicy":{"storeRequestBody":true,"discardBase64Media":true}}}`},
+		{"legacy client disables body storage", `mutation { updateStoragePolicy(input:{storeRequestBody:false}) }`, `{"data":{"updateStoragePolicy":true}}`},
+		{"preference survives disabled body storage", query, `{"data":{"storagePolicy":{"storeRequestBody":false,"discardBase64Media":true}}}`},
+		{"explicit false clears preference", `mutation { updateStoragePolicy(input:{storeRequestBody:true,discardBase64Media:false}) }`, `{"data":{"updateStoragePolicy":true}}`},
+		{"cleared value round trips", query, `{"data":{"storagePolicy":{"storeRequestBody":true,"discardBase64Media":false}}}`},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			payload, err := json.Marshal(map[string]string{"query": step.query})
+			require.NoError(t, err)
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/graphql", strings.NewReader(string(payload)))
+			req.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			server.ServeHTTP(response, req)
+			require.Equal(t, http.StatusOK, response.Code)
+			require.JSONEq(t, step.expected, response.Body.String())
+		})
+	}
+}
+
+func TestStoragePolicyZstdGraphQL(t *testing.T) {
+	db := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
+	defer db.Close()
+	system := biz.NewSystemService(biz.SystemServiceParams{Ent: db, RequestBodyZstd: true, CacheConfig: xcache.Config{Mode: xcache.ModeMemory}})
+	server := handler.NewDefaultServer(NewExecutableSchema(Config{Resolvers: &Resolver{client: db, systemService: system}}))
+	execute := func(query string, scopes ...string) map[string]any {
+		t.Helper()
+		payload, err := json.Marshal(map[string]string{"query": query})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/admin/graphql", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		ctx := authz.NewUserContext(ent.NewContext(req.Context(), db), 123)
+		ctx = contexts.WithUser(ctx, &ent.User{ID: 123, Scopes: scopes})
+		recorder := httptest.NewRecorder()
+		server.ServeHTTP(recorder, req.WithContext(ctx))
+		var result map[string]any
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &result), recorder.Body.String())
+		return result
+	}
+	read := `{ storagePolicy { requestBodyZstd } }`
+	assertRead := func(want bool) {
+		t.Helper()
+		result := execute(read, "read_settings")
+		require.NotContains(t, result, "errors")
+		require.Equal(t, map[string]any{"storagePolicy": map[string]any{"requestBodyZstd": want}}, result["data"])
+	}
+	mutation := func(input string) string {
+		return `mutation { updateStoragePolicy(input:` + input + `) }`
+	}
+	assertRead(true)
+	require.Contains(t, execute(read, "write_settings"), "errors")
+	writeFalse := mutation(`{requestBodyZstd:false}`)
+	require.Contains(t, execute(writeFalse, "read_settings"), "errors")
+	assertRead(true)
+	for _, input := range []string{`{requestBodyZstd:false}`, `{storeRequestBody:true}`, `{requestBodyZstd:null}`} {
+		result := execute(mutation(input), "write_settings")
+		require.NotContains(t, result, "errors")
+		require.Equal(t, map[string]any{"updateStoragePolicy": true}, result["data"])
+		assertRead(false)
+	}
+	require.NotContains(t, execute(mutation(`{requestBodyZstd:true}`), "write_settings"), "errors")
+	assertRead(true)
+}
+
+func TestMutationResolver_TriggerGcCleanupUsesFreshTransactions(t *testing.T) {
+	resolver, ctx, client := setupTestSystemMutationResolver(t)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	resolver.gcWorker = &gc.Worker{Ent: client, SystemService: resolver.systemService}
+
+	project, err := client.Project.Create().SetName("manual cleanup").Save(ctx)
+	require.NoError(t, err)
+
+	var requestID int
+	// synctest.Test waits for the cleanup goroutine to exit before returning.
+	synctest.Test(t, func(t *testing.T) {
+		old, err := client.Request.Create().
+			SetProjectID(project.ID).
+			SetCreatedAt(time.Now().AddDate(0, 0, -7)).
+			SetModelID("test-model").
+			SetFormat("openai/chat_completions").
+			SetSource(request.SourceAPI).
+			SetStatus(request.StatusCompleted).
+			SetRequestBody(objects.JSONRawMessage(`{"prompt":"expired"}`)).
+			SetResponseBody(objects.JSONRawMessage(`{"answer":"expired"}`)).
+			Save(ctx)
+		require.NoError(t, err)
+		requestID = old.ID
+
+		// Reproduce the context the background job sees after GraphQL commits.
+		callerCtx := contexts.WithUser(ctx, &ent.User{ID: 1, IsOwner: true})
+		txCtx, tx, err := client.OpenTx(callerCtx)
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit())
+
+		ok, err := resolver.TriggerGcCleanup(txCtx, gc.TriggerGcCleanupInput{
+			RequestBodiesCleanupDays:  3,
+			ResponseBodiesCleanupDays: 3,
+		})
+		require.NoError(t, err)
+		require.True(t, ok)
+	})
+
+	row, err := client.Request.Get(ctx, requestID)
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(row.RequestBody))
+	require.JSONEq(t, `{}`, string(row.ResponseBody))
 }
 
 func TestMutationResolver_UpdateSystemChannelSettings_MergesAutoSyncWithoutOverwritingProbe(t *testing.T) {
@@ -179,128 +315,49 @@ func TestMutationResolver_UpdateSystemChannelSettings_MergesPrompts(t *testing.T
 	require.Equal(t, "updated user", setting.TestUserPrompt)
 }
 
-func TestQuotaEnforcementSettingsResolver_AllowedChannelIDs(t *testing.T) {
+func TestMutationResolver_UpdateQuotaRoutingSettings_RoundTrips(t *testing.T) {
 	resolver, ctx, client := setupTestSystemMutationResolver(t)
 	defer client.Close()
 
-	qrs := resolver.QuotaEnforcementSettings().(*quotaEnforcementSettingsResolver)
+	mode := objects.QuotaRoutingModeBackpressure
+	ok, err := resolver.UpdateQuotaRoutingSettings(ctx, UpdateQuotaRoutingSettingsInput{DefaultMode: &mode})
+	require.NoError(t, err)
+	require.True(t, ok)
 
-	t.Run("non-empty slice maps to []*objects.GUID correctly", func(t *testing.T) {
-		settings := &biz.QuotaEnforcementSettings{
-			AllowedChannelIDs: []int{42, 7, 99},
-		}
-		guids, err := qrs.AllowedChannelIDs(ctx, settings)
-		require.NoError(t, err)
-		require.Len(t, guids, 3)
-		require.Equal(t, "Channel", guids[0].Type)
-		require.Equal(t, 42, guids[0].ID)
-		require.Equal(t, "Channel", guids[1].Type)
-		require.Equal(t, 7, guids[1].ID)
-		require.Equal(t, "Channel", guids[2].Type)
-		require.Equal(t, 99, guids[2].ID)
-	})
+	settings, err := resolver.systemService.QuotaRoutingSettings(ctx)
+	require.NoError(t, err)
+	require.Equal(t, objects.QuotaRoutingModeBackpressure, settings.DefaultMode)
 
-	t.Run("nil slice returns empty slice", func(t *testing.T) {
-		settings := &biz.QuotaEnforcementSettings{
-			AllowedChannelIDs: nil,
-		}
-		guids, err := qrs.AllowedChannelIDs(ctx, settings)
-		require.NoError(t, err)
-		require.NotNil(t, guids)
-		require.Empty(t, guids)
-	})
-
-	t.Run("empty slice returns empty slice", func(t *testing.T) {
-		settings := &biz.QuotaEnforcementSettings{
-			AllowedChannelIDs: []int{},
-		}
-		guids, err := qrs.AllowedChannelIDs(ctx, settings)
-		require.NoError(t, err)
-		require.NotNil(t, guids)
-		require.Empty(t, guids)
-	})
-
-	t.Run("round-trips with mutation resolver IntGuids conversion", func(t *testing.T) {
-		originalIDs := []int{10, 20, 30}
-		settings := &biz.QuotaEnforcementSettings{
-			AllowedChannelIDs: originalIDs,
-		}
-		// Query resolver: int -> []*GUID
-		guids, err := qrs.AllowedChannelIDs(ctx, settings)
-		require.NoError(t, err)
-		// Mutation resolver: []*GUID -> int
-		back := objects.IntGuids(guids)
-		require.Equal(t, originalIDs, back)
-	})
+	ok, err = resolver.UpdateQuotaRoutingSettings(ctx, UpdateQuotaRoutingSettingsInput{})
+	require.NoError(t, err)
+	require.True(t, ok)
+	settings, err = resolver.systemService.QuotaRoutingSettings(ctx)
+	require.NoError(t, err)
+	require.Equal(t, objects.QuotaRoutingModeBackpressure, settings.DefaultMode)
 }
 
-func TestMutationResolver_UpdateQuotaEnforcementSettings(t *testing.T) {
-	resolver, ctx, client := setupTestSystemMutationResolver(t)
+func TestMutationResolver_UpdateQuotaRoutingSettings_RejectsUnauthorizedCaller(t *testing.T) {
+	resolver, _, client := setupTestSystemMutationResolver(t)
 	defer client.Close()
 
-	t.Run("AllowedChannelIDs round-trips through mutation", func(t *testing.T) {
-		channelIDs := []*objects.GUID{
-			{Type: "Channel", ID: 5},
-			{Type: "Channel", ID: 13},
-		}
-		ok, err := resolver.UpdateQuotaEnforcementSettings(ctx, UpdateQuotaEnforcementSettingsInput{
-			Enabled:           lo.ToPtr(true),
-			Mode:              lo.ToPtr(biz.QuotaEnforcementModeDePrioritize),
-			AllowedChannelIDs: channelIDs,
-		})
-		require.NoError(t, err)
-		require.True(t, ok)
+	_, err := resolver.UpdateQuotaRoutingSettings(context.Background(), UpdateQuotaRoutingSettingsInput{})
+	require.ErrorContains(t, err, "permission denied: requires write_settings scope")
+}
 
-		// Verify via service
-		settings, err := resolver.systemService.QuotaEnforcementSettings(ctx)
-		require.NoError(t, err)
-		require.Equal(t, []int{5, 13}, settings.AllowedChannelIDs)
-		require.True(t, settings.Enabled)
-		require.Equal(t, biz.QuotaEnforcementModeDePrioritize, settings.Mode)
+func TestUpdateQuotaRoutingSettingsInput_RejectsInvalidEnum(t *testing.T) {
+	ec := &executionContext{}
+
+	_, err := ec.unmarshalInputUpdateQuotaRoutingSettingsInput(context.Background(), map[string]any{
+		"defaultMode": "INVALID_MODE",
 	})
+	require.Error(t, err)
+}
 
-	t.Run("partial update preserves other fields", func(t *testing.T) {
-		// Seed existing settings
-		require.NoError(t, resolver.systemService.SetQuotaEnforcementSettings(ctx, biz.QuotaEnforcementSettings{
-			Enabled:           true,
-			Mode:              biz.QuotaEnforcementModeDePrioritize,
-			AllowedChannelIDs: []int{1, 2, 3},
-		}))
-
-		// Only change AllowedChannelIDs
-		newIDs := []*objects.GUID{{Type: "Channel", ID: 99}}
-		ok, err := resolver.UpdateQuotaEnforcementSettings(ctx, UpdateQuotaEnforcementSettingsInput{
-			AllowedChannelIDs: newIDs,
-		})
-		require.NoError(t, err)
-		require.True(t, ok)
-
-		settings, err := resolver.systemService.QuotaEnforcementSettings(ctx)
-		require.NoError(t, err)
-		// AllowedChannelIDs updated
-		require.Equal(t, []int{99}, settings.AllowedChannelIDs)
-		// Other fields preserved
-		require.True(t, settings.Enabled)
-		require.Equal(t, biz.QuotaEnforcementModeDePrioritize, settings.Mode)
-	})
-
-	t.Run("nil AllowedChannelIDs input preserves existing", func(t *testing.T) {
-		// Seed existing settings
-		require.NoError(t, resolver.systemService.SetQuotaEnforcementSettings(ctx, biz.QuotaEnforcementSettings{
-			Enabled:           true,
-			Mode:              biz.QuotaEnforcementModeExhaustedOnly,
-			AllowedChannelIDs: []int{7, 8},
-		}))
-
-		// Send an update that does NOT include AllowedChannelIDs (nil)
-		ok, err := resolver.UpdateQuotaEnforcementSettings(ctx, UpdateQuotaEnforcementSettingsInput{})
-		require.NoError(t, err)
-		require.True(t, ok)
-
-		settings, err := resolver.systemService.QuotaEnforcementSettings(ctx)
-		require.NoError(t, err)
-		require.Equal(t, []int{7, 8}, settings.AllowedChannelIDs)
-	})
+func TestSystemSchema_DoesNotExposeQuotaEnforcementAPI(t *testing.T) {
+	schema, err := os.ReadFile("system.graphql")
+	require.NoError(t, err)
+	require.NotContains(t, string(schema), "QuotaEnforcementMode")
+	require.NotContains(t, string(schema), "QuotaEnforcementSettings")
 }
 
 func TestUpdateSystemChannelSettingsInput_PromptPresence(t *testing.T) {
